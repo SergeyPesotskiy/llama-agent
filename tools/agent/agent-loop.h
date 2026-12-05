@@ -53,6 +53,11 @@ struct agent_config {
     bool subagents_enabled = false;  // task tool available
     int max_subagent_depth = 0;      // 0 = disabled, 1-5 = nesting depth
     bool subagent_own_slot = false;  // subagents get their own server slot (needs --parallel >= 2)
+
+    // Tool output guard: wrap tool results in <external_data untrusted> and
+    // add the data-not-instructions line. Opt-in via --tool-output-guard
+    // (default off: prompt byte-identical to historical behavior).
+    bool tool_output_guard = false;
 };
 
 // Result from running the agent loop

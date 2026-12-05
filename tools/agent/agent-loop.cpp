@@ -1,5 +1,6 @@
 #include "agent-loop.h"
 #include "agent-loop-internal.h"
+#include "tool-output-guard.h"
 
 #include <chrono>
 #include <sstream>
@@ -181,6 +182,10 @@ If a skill has `<allowed_tools>`, it declares which tools it needs. This helps y
         system_prompt += "Current date: " + std::string(date_buf) + "\n";
     }
 
+    if (config.tool_output_guard) {
+        system_prompt += tool_output_guard_system_line();
+    }
+
     // Store the full system prompt so subagents can reuse it as a prefix
     // (maximizes KV cache hits when parent and subagent share a server slot)
     tool_ctx_.base_system_prompt = system_prompt;
@@ -347,14 +352,25 @@ void agent_loop::add_tool_result_message(const std::string & tool_name,
     } else {
         // Include output if available (e.g., bash stderr), plus error message if set
         if (!result.output.empty() && !result.error.empty()) {
-            msg["content"] = result.output + "
-Error: " + result.error;
+            msg["content"] = result.output + "\nError: " + result.error;
         } else if (!result.output.empty()) {
             msg["content"] = result.output;
         } else if (!result.error.empty()) {
             msg["content"] = "Error: " + result.error;
         } else {
             msg["content"] = "Error: Tool failed with no output";
+        }
+    }
+
+    if (config_.tool_output_guard) {
+        if (msg["content"].is_string()) {
+            msg["content"] = tool_output_guard_wrap(msg["content"].get<std::string>(), true);
+        } else if (msg["content"].is_array()) {
+            for (auto & block : msg["content"]) {
+                if (block.is_object() && block.contains("text") && block["text"].is_string()) {
+                    block["text"] = tool_output_guard_wrap(block["text"].get<std::string>(), true);
+                }
+            }
         }
     }
 

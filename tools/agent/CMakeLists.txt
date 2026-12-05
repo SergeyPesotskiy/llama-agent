@@ -12,6 +12,7 @@ set(AGENT_CORE_SOURCES
     local-inference-backend.cpp
     session-file.cpp
     tool-registry.cpp
+    tool-output-guard.cpp
     permission-policy.cpp
     permission.cpp
     permission-async.cpp
@@ -185,6 +186,15 @@ if(LLAMA_BUILD_TESTS)
     target_compile_features(test-agent-tool-parser PRIVATE cxx_std_17)
     target_include_directories(test-agent-tool-parser PRIVATE ../server)
     add_test(NAME agent-tool-parser COMMAND test-agent-tool-parser)
+
+    add_executable(test-agent-tool-output-guard
+        test-tool-output-guard.cpp
+        tool-output-guard.cpp
+    )
+    target_link_libraries(test-agent-tool-output-guard PRIVATE llama-common ${CMAKE_THREAD_LIBS_INIT})
+    target_compile_features(test-agent-tool-output-guard PRIVATE cxx_std_17)
+    target_include_directories(test-agent-tool-output-guard PRIVATE ../server)
+    add_test(NAME agent-tool-output-guard COMMAND test-agent-tool-output-guard)
 
     add_executable(test-agent-inference-backend
         test-inference-backend.cpp
