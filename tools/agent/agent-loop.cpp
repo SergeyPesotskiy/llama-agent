@@ -1,6 +1,8 @@
 #include "agent-loop.h"
 #include "agent-loop-internal.h"
 #include "tool-output-guard.h"
+#include "tool-output-utf8.h"
+#include "encoding-detect.h"
 
 #include <chrono>
 #include <sstream>
@@ -362,6 +364,20 @@ void agent_loop::add_tool_result_message(const std::string & tool_name,
         }
     }
 
+    // Safety net (rev.enc2): a tool message must never carry a byte that
+    // makes the next request's strict JSON dump throw type_error.316. The
+    // execute paths already normalize tool_result payloads; this also covers
+    // any other route into the history (idempotent for valid UTF-8).
+    if (msg["content"].is_string()) {
+        msg["content"] = enc::utf8_ensure(msg["content"].get<std::string>());
+    } else if (msg["content"].is_array()) {
+        for (auto & block : msg["content"]) {
+            if (block.is_object() && block.contains("text") && block["text"].is_string()) {
+                block["text"] = enc::utf8_ensure(block["text"].get<std::string>());
+            }
+        }
+    }
+
     if (config_.tool_output_guard) {
         if (msg["content"].is_string()) {
             msg["content"] = tool_output_guard_wrap(msg["content"].get<std::string>(), true);
@@ -530,6 +546,7 @@ agent_loop_result agent_loop::run_streaming(
             }
 
             tool_result tool_res = execute_tool_call_async(call, on_event, *async_perms, should_stop);
+            tool_result_ensure_utf8(tool_res); // same contract as the sync path
 
             auto end_time = std::chrono::steady_clock::now();
             auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time).count();

@@ -105,7 +105,9 @@ inference_result local_inference_backend::complete(
         auto server_meta = server_ctx_.get_meta();
 
         common_json body = common_json::object();
-        body["messages"] = common_json::parse(request.messages.dump());
+        // replace: tool payloads are UTF-8-normalized at execution; a stray
+        // invalid byte must degrade, not kill the request (type_error.316).
+        body["messages"] = common_json::parse(request.messages.dump(-1, ' ', false, json::error_handler_t::replace));
         if (!request.tools.empty()) {
             body["tools"] = common_chat_tools_to_json_oaicompat(request.tools);
         }

@@ -37,3 +37,13 @@
 
 Ветка-эталон в нашем форке: reference/subagent-original (орфан, не мержить).
 Лицензия: MIT (llama.cpp), авторство — fullstackwebdev.
+
+## Дополнение от 05.12.2026 (в этой же ветке)
+- `patches/` — оригинальные PR #10/#11/#16 и миграция в виде format-patch
+  (применяются к базе их эпохи);
+- `wrp1979-notes.md` — аттестация независимого снимка + список собственного
+  вклада wrp1979 (Docker/UI) как «запас на будущее»;
+- полная история оригинала (подлинные коммиты): бандл
+  fullstackwebdev-subagent-origin.bundle — лежит в /home/user/git/ (на .148)
+  и приложен ассетом к GitHub-релизу `subagent-origin-8f62d2bd` нашего форка
+  (прямой push ref невозможен: PAT без workflow-scope).

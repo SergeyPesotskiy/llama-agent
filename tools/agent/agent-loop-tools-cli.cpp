@@ -1,6 +1,7 @@
 #include "agent-loop.h"
 #include "console.h"
 #include "terminal-image.h"
+#include "tool-output-utf8.h"
 
 #include <chrono>
 #include <filesystem>
@@ -134,6 +135,14 @@ tool_result agent_loop::execute_tool_call(const common_chat_tool_call & call) {
     tool_result result = registry.execute_filtered(call.name, args, tool_ctx_, bash_patterns_);
     auto end_time = std::chrono::steady_clock::now();
     auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time).count();
+
+    // Tool output is external data: normalize it to valid UTF-8 right here so
+    // the display, the session file and the model request all see the same
+    // readable text (valid UTF-8 is untouched byte-for-byte). Without this a
+    // raw non-UTF-8 byte (e.g. CP866 from a remote Windows shell over ssh)
+    // makes the next strict JSON dump throw type_error.316 and bricks the
+    // conversation.
+    tool_result_ensure_utf8(result);
 
     if (!is_subagent_) {
         console::spinner::stop();

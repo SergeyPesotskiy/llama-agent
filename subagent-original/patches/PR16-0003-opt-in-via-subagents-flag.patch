@@ -1,0 +1,141 @@
+From 84e0c3776d64fc5251d182cc4c6de3d5062987d3 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Victor=20Mu=C5=A1tar?= <victor.mustar@gmail.com>
+Date: Tue, 13 Jan 2026 16:35:43 +0100
+Subject: [PATCH] agent: make subagents opt-in via --subagents flag
+
+Subagents (task tool) are now disabled by default. Use --subagents
+to enable them, or --max-subagent-depth N for custom nesting depth.
+
+This gives users more control over agent behavior and reduces
+complexity for users who don't need the subagent functionality.
+---
+ tools/agent/README.md                   |  6 ++++
+ tools/agent/agent.cpp                   | 10 +++++-
+ tools/agent/server/agent-server.cpp     | 45 +++++++++++++++++++++++++
+ tools/agent/subagent/subagent-display.h |  2 +-
+ 4 files changed, 61 insertions(+), 2 deletions(-)
+
+diff --git a/tools/agent/README.md b/tools/agent/README.md
+index fc6ea4f6d..0e6682dd7 100644
+--- a/tools/agent/README.md
++++ b/tools/agent/README.md
+@@ -93,6 +93,12 @@ llama-agent -hf unsloth/Nemotron-3-Nano-30B-A3B-GGUF:Q5_K_M
+ 
+ Subagents are specialized child agents that handle complex tasks independently, keeping the main conversation context clean and efficient.
+ 
++| Flag | Description |
++|------|-------------|
++| `--subagents` | Enable subagents (disabled by default) |
++| `--max-subagent-depth N` | Set max nesting depth (0-5, default: 1 when enabled) |
++| `--no-subagents` | Explicitly disable subagents |
++
+ ### Why Subagents?
+ 
+ Without subagents, every file read and search pollutes your main context. With subagents, only a summary enters main context—the detailed exploration is discarded afterward.
+diff --git a/tools/agent/agent.cpp b/tools/agent/agent.cpp
+index e4dd6138a..633fbf746 100644
+--- a/tools/agent/agent.cpp
++++ b/tools/agent/agent.cpp
+@@ -108,7 +108,7 @@ int main(int argc, char ** argv) {
+     bool enable_skills = true;
+     bool enable_agents_md = true;
+     std::vector<std::string> extra_skills_paths;
+-    int max_subagent_depth = 1;  // Default: allow 1 level of subagent nesting
++    int max_subagent_depth = 0;  // Default: subagents disabled (use --subagents to enable)
+ 
+     for (int i = 1; i < argc; i++) {
+         std::string arg = argv[i];
+@@ -197,6 +197,14 @@ int main(int argc, char ** argv) {
+             }
+             argc--;
+             i--;  // Re-check this position
++        } else if (arg == "--subagents") {
++            max_subagent_depth = 1;
++            // Remove from argv
++            for (int j = i; j < argc - 1; j++) {
++                argv[j] = argv[j + 1];
++            }
++            argc--;
++            i--;  // Re-check this position
+         }
+     }
+ 
+diff --git a/tools/agent/server/agent-server.cpp b/tools/agent/server/agent-server.cpp
+index d5ea13472..5bdb5b154 100644
+--- a/tools/agent/server/agent-server.cpp
++++ b/tools/agent/server/agent-server.cpp
+@@ -9,6 +9,8 @@
+ #include "llama.h"
+ #include "log.h"
+ 
++#include "../subagent/subagent-display.h"
++
+ // MCP support (Unix only)
+ #ifndef _WIN32
+ #include "../mcp/mcp-server-manager.h"
+@@ -63,6 +65,49 @@ static server_http_context::handler_t ex_wrapper(server_http_context::handler_t
+ int main(int argc, char ** argv) {
+     common_params params;
+ 
++    // Parse custom flags before common_params_parse
++    int max_subagent_depth = 0;  // Default: subagents disabled
++    for (int i = 1; i < argc; i++) {
++        std::string arg = argv[i];
++        if (arg == "--subagents") {
++            max_subagent_depth = 1;
++            for (int j = i; j < argc - 1; j++) {
++                argv[j] = argv[j + 1];
++            }
++            argc--;
++            i--;
++        } else if (arg == "--no-subagents") {
++            max_subagent_depth = 0;
++            for (int j = i; j < argc - 1; j++) {
++                argv[j] = argv[j + 1];
++            }
++            argc--;
++            i--;
++        } else if (arg == "--max-subagent-depth") {
++            if (i + 1 < argc) {
++                try {
++                    max_subagent_depth = std::stoi(argv[i + 1]);
++                    if (max_subagent_depth < 0) max_subagent_depth = 0;
++                    if (max_subagent_depth > 5) max_subagent_depth = 5;
++                } catch (...) {
++                    fprintf(stderr, "Invalid --max-subagent-depth value: %s\n", argv[i + 1]);
++                    return 1;
++                }
++                for (int j = i; j < argc - 2; j++) {
++                    argv[j] = argv[j + 2];
++                }
++                argc -= 2;
++                i--;
++            } else {
++                fprintf(stderr, "--max-subagent-depth requires a value\n");
++                return 1;
++            }
++        }
++    }
++
++    // Set subagent depth before anything else
++    subagent_display::instance().set_max_depth(max_subagent_depth);
++
+     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
+         return 1;
+     }
+diff --git a/tools/agent/subagent/subagent-display.h b/tools/agent/subagent/subagent-display.h
+index 97416ddb8..bfc88c19a 100644
+--- a/tools/agent/subagent/subagent-display.h
++++ b/tools/agent/subagent/subagent-display.h
+@@ -69,7 +69,7 @@ private:
+ 
+     std::mutex mtx_;
+     std::atomic<int> depth_{0};
+-    int max_depth_ = 1;
++    int max_depth_ = 0;  // Default: subagents disabled
+ 
+     // Print tree characters for current depth
+     // If buffer is provided, output goes to buffer; otherwise to console
+-- 
+2.56.1
+

@@ -1,0 +1,944 @@
+From e6f319264358132cd5e722abb8cc5ff0833cd69e Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Victor=20Mu=C5=A1tar?= <victor.mustar@gmail.com>
+Date: Thu, 8 Jan 2026 11:26:45 +0100
+Subject: [PATCH] agent: add thread-safe parallel subagent support with prefix
+ caching
+
+This commit enables multiple subagents to run concurrently without crashes
+and optimizes memory usage through KV cache prefix sharing.
+
+## Thread-Safe Console Output
+
+- Add `g_console_mutex` to protect global console state in `console.cpp`
+- Add `output_guard` RAII class for atomic multi-line output operations
+- Add `set_display_unlocked()` internal function to avoid deadlocks when
+  lock is already held
+
+## Buffered Output for Background Tasks
+
+- New `subagent_output_buffer` class collects output segments per task
+- New `subagent_output_manager` singleton manages buffer lifecycles
+- Buffered output flushes atomically with task-ID prefixes for
+  readable interleaved output from parallel subagents
+
+## Subagent Display Updates
+
+- Add dual-mode output: direct for synchronous, buffered for background
+- Update print functions to accept optional buffer parameter
+- Scope class now supports both direct and buffered constructors
+
+## KV Cache Prefix Sharing
+
+- Add `base_system_prompt` field to `tool_context` for sharing prompt prefix
+- Main agent stores base prompt (~400 tokens) containing identity and tools
+- Subagent prompts now start with parent's base prompt to enable automatic
+  KV cache prefix detection and reuse by llama.cpp server
+
+The prefix caching optimization reduces prompt processing time for subagents
+by reusing cached tokens from the shared system prompt prefix.
+---
+ common/console.cpp                        |  46 +++++-
+ common/console.h                          |  23 +++
+ tools/agent/CMakeLists.txt                |   1 +
+ tools/agent/agent-loop.cpp                |  21 +++
+ tools/agent/subagent/subagent-display.cpp | 180 +++++++++++++++-------
+ tools/agent/subagent/subagent-display.h   |  23 ++-
+ tools/agent/subagent/subagent-output.cpp  | 165 ++++++++++++++++++++
+ tools/agent/subagent/subagent-output.h    |  74 +++++++++
+ tools/agent/subagent/subagent-runner.cpp  |  58 +++++--
+ tools/agent/subagent/subagent-runner.h    |   5 +
+ tools/agent/tool-registry.h               |   4 +
+ 11 files changed, 531 insertions(+), 69 deletions(-)
+ create mode 100644 tools/agent/subagent/subagent-output.cpp
+ create mode 100644 tools/agent/subagent/subagent-output.h
+
+diff --git a/common/console.cpp b/common/console.cpp
+index 857e94845..d03aa5ff9 100644
+--- a/common/console.cpp
++++ b/common/console.cpp
+@@ -83,6 +83,10 @@ namespace console {
+ 
+     static bool         bracket_paste_mode = false;  // true when inside ESC[200~ ... ESC[201~
+ 
++    // Thread-safety mutex for console operations
++    // Protects: current_display, out (FILE*), and all console output operations
++    static std::mutex   g_console_mutex;
++
+     //
+     // Init and cleanup
+     //
+@@ -179,7 +183,8 @@ namespace console {
+     //
+ 
+     // Keep track of current display and only emit ANSI code if it changes
+-    void set_display(display_type display) {
++    // Internal version without lock (for use when lock is already held)
++    static void set_display_unlocked(display_type display) {
+         if (advanced_display && current_display != display) {
+             common_log_flush(common_log_main());
+             switch(display) {
+@@ -210,6 +215,11 @@ namespace console {
+         }
+     }
+ 
++    void set_display(display_type display) {
++        std::lock_guard<std::mutex> lock(g_console_mutex);
++        set_display_unlocked(display);
++    }
++
+     static char32_t getchar32() {
+ #if defined(_WIN32)
+         HANDLE hConsole = GetStdHandle(STD_INPUT_HANDLE);
+@@ -1198,6 +1208,7 @@ namespace console {
+     }
+ 
+     void log(const char * fmt, ...) {
++        std::lock_guard<std::mutex> lock(g_console_mutex);
+         va_list args;
+         va_start(args, fmt);
+         vfprintf(out, fmt, args);
+@@ -1205,16 +1216,45 @@ namespace console {
+     }
+ 
+     void error(const char * fmt, ...) {
++        std::lock_guard<std::mutex> lock(g_console_mutex);
+         va_list args;
+         va_start(args, fmt);
+         display_type cur = current_display;
+-        set_display(DISPLAY_TYPE_ERROR);
++        set_display_unlocked(DISPLAY_TYPE_ERROR);
+         vfprintf(out, fmt, args);
+-        set_display(cur); // restore previous color
++        set_display_unlocked(cur); // restore previous color
+         va_end(args);
+     }
+ 
+     void flush() {
++        std::lock_guard<std::mutex> lock(g_console_mutex);
++        fflush(out);
++    }
++
++    //
++    // output_guard implementation
++    //
++
++    output_guard::output_guard() {
++        g_console_mutex.lock();
++    }
++
++    output_guard::~output_guard() {
++        g_console_mutex.unlock();
++    }
++
++    void output_guard::write(const char * fmt, ...) {
++        va_list args;
++        va_start(args, fmt);
++        vfprintf(out, fmt, args);
++        va_end(args);
++    }
++
++    void output_guard::set_display(display_type type) {
++        set_display_unlocked(type);
++    }
++
++    void output_guard::flush() {
+         fflush(out);
+     }
+ }
+diff --git a/common/console.h b/common/console.h
+index 6d0db6420..24f90bed7 100644
+--- a/common/console.h
++++ b/common/console.h
+@@ -39,4 +39,27 @@ namespace console {
+     void error(const char * fmt, ...);
+ 
+     void flush();
++
++    // RAII guard for atomic multi-part console output
++    // Holds the console mutex for the lifetime of the object
++    // Use this when you need to output multiple lines/parts atomically
++    class output_guard {
++    public:
++        output_guard();
++        ~output_guard();
++
++        // Non-copyable, non-movable
++        output_guard(const output_guard &) = delete;
++        output_guard & operator=(const output_guard &) = delete;
++
++        // Write to console (mutex already held)
++        LLAMA_COMMON_ATTRIBUTE_FORMAT(2, 3)
++        void write(const char * fmt, ...);
++
++        // Change display type (mutex already held)
++        void set_display(display_type type);
++
++        // Flush output (mutex already held)
++        void flush();
++    };
+ }
+diff --git a/tools/agent/CMakeLists.txt b/tools/agent/CMakeLists.txt
+index 6d8c36369..673c20f0c 100644
+--- a/tools/agent/CMakeLists.txt
++++ b/tools/agent/CMakeLists.txt
+@@ -10,6 +10,7 @@ set(AGENT_SOURCES
+     subagent/subagent-types.cpp
+     subagent/subagent-display.cpp
+     subagent/subagent-runner.cpp
++    subagent/subagent-output.cpp
+     tools/tool-bash.cpp
+     tools/tool-read.cpp
+     tools/tool-write.cpp
+diff --git a/tools/agent/agent-loop.cpp b/tools/agent/agent-loop.cpp
+index 61fed3435..b03192441 100644
+--- a/tools/agent/agent-loop.cpp
++++ b/tools/agent/agent-loop.cpp
+@@ -77,6 +77,27 @@ agent_loop::agent_loop(server_context & server_ctx,
+     permission_mgr_.set_project_root(tool_ctx_.working_dir);
+     permission_mgr_.set_yolo_mode(config.yolo_mode);
+ 
++    // Base prompt shared with subagents for KV cache prefix sharing
++    // Subagent prompts start with this exact text to maximize cache hits
++    static const char * BASE_PROMPT_PREFIX = R"(You are llama-agent, a powerful local AI coding assistant running on llama.cpp.
++
++You help users with software engineering tasks by reading files, writing code, running commands, and navigating codebases. You run entirely on the user's machine - no data leaves their system.
++
++# Tools
++
++You have access to the following tools:
++
++- **bash**: Execute shell commands. Use for git, build commands, running tests, etc.
++- **read**: Read file contents with line numbers. Always read files before editing them.
++- **write**: Create new files or overwrite existing ones.
++- **edit**: Make targeted edits using search/replace. The old_string must match exactly. Use replace_all=true to replace all occurrences of a word or phrase.
++- **glob**: Find files matching a pattern. Use to explore project structure.
++
++)";
++
++    // Store base prompt for subagents to inherit (enables KV cache prefix sharing)
++    tool_ctx_.base_system_prompt = BASE_PROMPT_PREFIX;
++
+     // Add system prompt for tool usage
+     std::string system_prompt = R"(You are llama-agent, a powerful local AI coding assistant running on llama.cpp.
+ 
+diff --git a/tools/agent/subagent/subagent-display.cpp b/tools/agent/subagent/subagent-display.cpp
+index e447e1642..e9e7021d5 100644
+--- a/tools/agent/subagent/subagent-display.cpp
++++ b/tools/agent/subagent/subagent-display.cpp
+@@ -1,4 +1,5 @@
+ #include "subagent-display.h"
++#include "subagent-output.h"
+ #include "console.h"
+ 
+ #include <sstream>
+@@ -31,89 +32,162 @@ subagent_display & subagent_display::instance() {
+ void subagent_display::print_header(int depth, const std::string & icon,
+                                      const std::string & name,
+                                      const std::string & type_name,
+-                                     const std::string & description) {
++                                     const std::string & description,
++                                     subagent_output_buffer * buffer) {
+     std::string prefix = subagent_indent_prefix(depth);
+ 
+-    // Print: ┌── ⚡ name (type)
+-    console::log("\n%s%s%s%s ", prefix.c_str(), TREE_CORNER_TOP, TREE_HORIZONTAL, TREE_HORIZONTAL);
+-    console::log("%s ", icon.c_str());
+-    console::set_display(DISPLAY_TYPE_SUBAGENT);
+-    console::log("%s", name.c_str());
+-    console::set_display(DISPLAY_TYPE_RESET);
+-    console::set_display(DISPLAY_TYPE_REASONING);
+-    console::log(" (%s)\n", type_name.c_str());
+-    console::set_display(DISPLAY_TYPE_RESET);
+-
+-    // Print description if provided
+-    if (!description.empty()) {
+-        console::log("%s%s   ", prefix.c_str(), TREE_VERTICAL);
+-        console::set_display(DISPLAY_TYPE_REASONING);
+-        console::log("%s\n", description.c_str());
+-        console::set_display(DISPLAY_TYPE_RESET);
++    if (buffer) {
++        // Buffered mode: write to buffer
++        buffer->write(DISPLAY_TYPE_RESET, "\n%s%s%s%s ", prefix.c_str(), TREE_CORNER_TOP, TREE_HORIZONTAL, TREE_HORIZONTAL);
++        buffer->write(DISPLAY_TYPE_RESET, "%s ", icon.c_str());
++        buffer->write(DISPLAY_TYPE_SUBAGENT, "%s", name.c_str());
++        buffer->write(DISPLAY_TYPE_REASONING, " (%s)\n", type_name.c_str());
++
++        if (!description.empty()) {
++            buffer->write(DISPLAY_TYPE_RESET, "%s%s   ", prefix.c_str(), TREE_VERTICAL);
++            buffer->write(DISPLAY_TYPE_REASONING, "%s\n", description.c_str());
++        }
++    } else {
++        // Direct mode: use output_guard for atomic output
++        console::output_guard guard;
++
++        guard.write("\n%s%s%s%s ", prefix.c_str(), TREE_CORNER_TOP, TREE_HORIZONTAL, TREE_HORIZONTAL);
++        guard.write("%s ", icon.c_str());
++        guard.set_display(DISPLAY_TYPE_SUBAGENT);
++        guard.write("%s", name.c_str());
++        guard.set_display(DISPLAY_TYPE_RESET);
++        guard.set_display(DISPLAY_TYPE_REASONING);
++        guard.write(" (%s)\n", type_name.c_str());
++        guard.set_display(DISPLAY_TYPE_RESET);
++
++        if (!description.empty()) {
++            guard.write("%s%s   ", prefix.c_str(), TREE_VERTICAL);
++            guard.set_display(DISPLAY_TYPE_REASONING);
++            guard.write("%s\n", description.c_str());
++            guard.set_display(DISPLAY_TYPE_RESET);
++        }
+     }
+ }
+ 
+ void subagent_display::print_tool_call(int depth, const std::string & tool_name,
+                                         const std::string & args_summary,
+-                                        int elapsed_ms) {
++                                        int elapsed_ms,
++                                        subagent_output_buffer * buffer) {
+     std::string prefix = subagent_indent_prefix(depth);
+ 
+-    // Print: │   ├─› tool_name args (timing)
+-    console::log("%s%s   %s%s%s ", prefix.c_str(), TREE_VERTICAL, TREE_TEE, TREE_HORIZONTAL, ARROW_RIGHT);
+-    console::set_display(DISPLAY_TYPE_INFO);
+-    console::log("%s", tool_name.c_str());
+-    console::set_display(DISPLAY_TYPE_RESET);
++    if (buffer) {
++        // Buffered mode
++        buffer->write(DISPLAY_TYPE_RESET, "%s%s   %s%s%s ", prefix.c_str(), TREE_VERTICAL, TREE_TEE, TREE_HORIZONTAL, ARROW_RIGHT);
++        buffer->write(DISPLAY_TYPE_INFO, "%s", tool_name.c_str());
+ 
+-    if (!args_summary.empty()) {
+-        console::log(" %s", args_summary.c_str());
+-    }
++        if (!args_summary.empty()) {
++            buffer->write(DISPLAY_TYPE_RESET, " %s", args_summary.c_str());
++        }
+ 
+-    console::log(" ");
+-    console::set_display(DISPLAY_TYPE_REASONING);
+-    if (elapsed_ms < 1000) {
+-        console::log("(%dms)", elapsed_ms);
++        buffer->write(DISPLAY_TYPE_RESET, " ");
++        if (elapsed_ms < 1000) {
++            buffer->write(DISPLAY_TYPE_REASONING, "(%dms)", elapsed_ms);
++        } else {
++            buffer->write(DISPLAY_TYPE_REASONING, "(%.1fs)", elapsed_ms / 1000.0);
++        }
++        buffer->write(DISPLAY_TYPE_RESET, "\n");
+     } else {
+-        console::log("(%.1fs)", elapsed_ms / 1000.0);
+-    }
+-    console::set_display(DISPLAY_TYPE_RESET);
+-    console::log("\n");
+-}
++        // Direct mode
++        console::output_guard guard;
+ 
+-void subagent_display::print_done(int depth, int elapsed_ms) {
+-    std::string prefix = subagent_indent_prefix(depth);
++        guard.write("%s%s   %s%s%s ", prefix.c_str(), TREE_VERTICAL, TREE_TEE, TREE_HORIZONTAL, ARROW_RIGHT);
++        guard.set_display(DISPLAY_TYPE_INFO);
++        guard.write("%s", tool_name.c_str());
++        guard.set_display(DISPLAY_TYPE_RESET);
+ 
+-    // Print: │   └── done (timing)
+-    console::log("%s%s   %s%s%s ", prefix.c_str(), TREE_VERTICAL, TREE_CORNER_BOTTOM, TREE_HORIZONTAL, TREE_HORIZONTAL);
+-    console::set_display(DISPLAY_TYPE_INFO);
+-    console::log("done");
+-    console::set_display(DISPLAY_TYPE_RESET);
++        if (!args_summary.empty()) {
++            guard.write(" %s", args_summary.c_str());
++        }
+ 
+-    if (elapsed_ms > 0) {
+-        console::log(" ");
+-        console::set_display(DISPLAY_TYPE_REASONING);
++        guard.write(" ");
++        guard.set_display(DISPLAY_TYPE_REASONING);
+         if (elapsed_ms < 1000) {
+-            console::log("(%dms)", elapsed_ms);
++            guard.write("(%dms)", elapsed_ms);
+         } else {
+-            console::log("(%.1fs)", elapsed_ms / 1000.0);
++            guard.write("(%.1fs)", elapsed_ms / 1000.0);
++        }
++        guard.set_display(DISPLAY_TYPE_RESET);
++        guard.write("\n");
++    }
++}
++
++void subagent_display::print_done(int depth, int elapsed_ms,
++                                   subagent_output_buffer * buffer) {
++    std::string prefix = subagent_indent_prefix(depth);
++
++    if (buffer) {
++        // Buffered mode
++        buffer->write(DISPLAY_TYPE_RESET, "%s%s   %s%s%s ", prefix.c_str(), TREE_VERTICAL, TREE_CORNER_BOTTOM, TREE_HORIZONTAL, TREE_HORIZONTAL);
++        buffer->write(DISPLAY_TYPE_INFO, "done");
++
++        if (elapsed_ms > 0) {
++            buffer->write(DISPLAY_TYPE_RESET, " ");
++            if (elapsed_ms < 1000) {
++                buffer->write(DISPLAY_TYPE_REASONING, "(%dms)", elapsed_ms);
++            } else {
++                buffer->write(DISPLAY_TYPE_REASONING, "(%.1fs)", elapsed_ms / 1000.0);
++            }
++        }
++        buffer->write(DISPLAY_TYPE_RESET, "\n");
++    } else {
++        // Direct mode
++        console::output_guard guard;
++
++        guard.write("%s%s   %s%s%s ", prefix.c_str(), TREE_VERTICAL, TREE_CORNER_BOTTOM, TREE_HORIZONTAL, TREE_HORIZONTAL);
++        guard.set_display(DISPLAY_TYPE_INFO);
++        guard.write("done");
++        guard.set_display(DISPLAY_TYPE_RESET);
++
++        if (elapsed_ms > 0) {
++            guard.write(" ");
++            guard.set_display(DISPLAY_TYPE_REASONING);
++            if (elapsed_ms < 1000) {
++                guard.write("(%dms)", elapsed_ms);
++            } else {
++                guard.write("(%.1fs)", elapsed_ms / 1000.0);
++            }
++            guard.set_display(DISPLAY_TYPE_RESET);
+         }
+-        console::set_display(DISPLAY_TYPE_RESET);
++        guard.write("\n");
+     }
+-    console::log("\n");
+ }
+ 
+ // scope implementation
+ 
++// Direct mode constructor (synchronous tasks)
+ subagent_display::scope::scope(subagent_display & display,
+                                 const std::string & name,
+                                 subagent_type type,
+                                 const std::string & description)
+     : display_(display)
++    , buffer_(nullptr)
++{
++    std::lock_guard<std::mutex> lock(display_.mtx_);
++    depth_ = display_.depth_.fetch_add(1);
++
++    const auto & config = get_subagent_config(type);
++    display_.print_header(depth_, config.icon, name, config.name, description, buffer_);
++}
++
++// Buffered mode constructor (background tasks)
++subagent_display::scope::scope(subagent_display & display,
++                                const std::string & name,
++                                subagent_type type,
++                                const std::string & description,
++                                subagent_output_buffer * buffer)
++    : display_(display)
++    , buffer_(buffer)
+ {
+     std::lock_guard<std::mutex> lock(display_.mtx_);
+     depth_ = display_.depth_.fetch_add(1);
+ 
+     const auto & config = get_subagent_config(type);
+-    display_.print_header(depth_, config.icon, name, config.name, description);
++    display_.print_header(depth_, config.icon, name, config.name, description, buffer_);
+ }
+ 
+ subagent_display::scope::~scope() {
+@@ -121,7 +195,7 @@ subagent_display::scope::~scope() {
+     display_.depth_.fetch_sub(1);
+ 
+     if (!done_reported_) {
+-        display_.print_done(depth_, 0);
++        display_.print_done(depth_, 0, buffer_);
+     }
+ }
+ 
+@@ -129,11 +203,11 @@ void subagent_display::scope::report_tool_call(const std::string & tool_name,
+                                                 const std::string & args_summary,
+                                                 int elapsed_ms) {
+     std::lock_guard<std::mutex> lock(display_.mtx_);
+-    display_.print_tool_call(depth_, tool_name, args_summary, elapsed_ms);
++    display_.print_tool_call(depth_, tool_name, args_summary, elapsed_ms, buffer_);
+ }
+ 
+ void subagent_display::scope::report_done(int elapsed_ms) {
+     std::lock_guard<std::mutex> lock(display_.mtx_);
+-    display_.print_done(depth_, elapsed_ms);
++    display_.print_done(depth_, elapsed_ms, buffer_);
+     done_reported_ = true;
+ }
+diff --git a/tools/agent/subagent/subagent-display.h b/tools/agent/subagent/subagent-display.h
+index 709914a7f..da592cf11 100644
+--- a/tools/agent/subagent/subagent-display.h
++++ b/tools/agent/subagent/subagent-display.h
+@@ -6,16 +6,28 @@
+ #include <mutex>
+ #include <string>
+ 
++// Forward declaration
++class subagent_output_buffer;
++
+ // Manages nested visual output for subagent execution
+ class subagent_display {
+ public:
+     // RAII class for managing a subagent display scope
+     class scope {
+     public:
++        // Direct mode (synchronous tasks) - outputs immediately to console
+         scope(subagent_display & display,
+               const std::string & name,
+               subagent_type type,
+               const std::string & description);
++
++        // Buffered mode (background tasks) - collects output in buffer
++        scope(subagent_display & display,
++              const std::string & name,
++              subagent_type type,
++              const std::string & description,
++              subagent_output_buffer * buffer);
++
+         ~scope();
+ 
+         // Prevent copying
+@@ -32,6 +44,7 @@ public:
+ 
+     private:
+         subagent_display & display_;
++        subagent_output_buffer * buffer_ = nullptr;  // nullptr = direct mode
+         int depth_;
+         bool done_reported_ = false;
+     };
+@@ -59,11 +72,15 @@ private:
+     int max_depth_ = 1;
+ 
+     // Print tree characters for current depth
++    // If buffer is provided, output goes to buffer; otherwise to console
+     void print_header(int depth, const std::string & icon, const std::string & name,
+-                      const std::string & type_name, const std::string & description);
++                      const std::string & type_name, const std::string & description,
++                      subagent_output_buffer * buffer = nullptr);
+     void print_tool_call(int depth, const std::string & tool_name,
+-                         const std::string & args_summary, int elapsed_ms);
+-    void print_done(int depth, int elapsed_ms);
++                         const std::string & args_summary, int elapsed_ms,
++                         subagent_output_buffer * buffer = nullptr);
++    void print_done(int depth, int elapsed_ms,
++                    subagent_output_buffer * buffer = nullptr);
+ 
+     friend class scope;
+ };
+diff --git a/tools/agent/subagent/subagent-output.cpp b/tools/agent/subagent/subagent-output.cpp
+new file mode 100644
+index 000000000..f8e98ef6e
+--- /dev/null
++++ b/tools/agent/subagent/subagent-output.cpp
+@@ -0,0 +1,165 @@
++#include "subagent-output.h"
++
++#include <cstdarg>
++#include <cstdio>
++#include <sstream>
++
++//
++// subagent_output_buffer implementation
++//
++
++subagent_output_buffer::subagent_output_buffer(const std::string & task_id)
++    : task_id_(task_id)
++{
++}
++
++void subagent_output_buffer::write(display_type type, const char * fmt, ...) {
++    va_list args;
++    va_start(args, fmt);
++
++    // Format the string
++    va_list args_copy;
++    va_copy(args_copy, args);
++    int size = vsnprintf(nullptr, 0, fmt, args_copy);
++    va_end(args_copy);
++
++    std::string content(size + 1, '\0');
++    vsnprintf(&content[0], size + 1, fmt, args);
++    content.resize(size);  // Remove trailing null
++
++    va_end(args);
++
++    // Add to buffer
++    std::lock_guard<std::mutex> lock(buffer_mutex_);
++    segments_.push_back({type, std::move(content)});
++}
++
++void subagent_output_buffer::write(const char * fmt, ...) {
++    va_list args;
++    va_start(args, fmt);
++
++    // Format the string
++    va_list args_copy;
++    va_copy(args_copy, args);
++    int size = vsnprintf(nullptr, 0, fmt, args_copy);
++    va_end(args_copy);
++
++    std::string content(size + 1, '\0');
++    vsnprintf(&content[0], size + 1, fmt, args);
++    content.resize(size);
++
++    va_end(args);
++
++    // Add to buffer with default display type
++    std::lock_guard<std::mutex> lock(buffer_mutex_);
++    segments_.push_back({DISPLAY_TYPE_RESET, std::move(content)});
++}
++
++void subagent_output_buffer::flush(bool with_task_prefix) {
++    std::lock_guard<std::mutex> lock(buffer_mutex_);
++
++    if (segments_.empty()) {
++        return;
++    }
++
++    // Use output_guard to hold the console mutex for atomic output
++    console::output_guard guard;
++
++    // Build prefix string
++    std::string prefix;
++    if (with_task_prefix && !task_id_.empty()) {
++        // Shorten task ID for display (task-abc12345 -> abc1)
++        std::string short_id = task_id_;
++        if (short_id.substr(0, 5) == "task-" && short_id.length() > 9) {
++            short_id = short_id.substr(5, 4);
++        }
++        prefix = "[" + short_id + "] ";
++    }
++
++    // Track if we're at start of a line (for prefixing)
++    bool at_line_start = true;
++
++    for (const auto & seg : segments_) {
++        guard.set_display(seg.type);
++
++        // Process content character by character to handle newlines
++        for (size_t i = 0; i < seg.content.size(); ++i) {
++            char c = seg.content[i];
++
++            if (at_line_start && !prefix.empty()) {
++                guard.set_display(DISPLAY_TYPE_REASONING);  // Dim prefix
++                guard.write("%s", prefix.c_str());
++                guard.set_display(seg.type);  // Restore segment color
++                at_line_start = false;
++            }
++
++            guard.write("%c", c);
++
++            if (c == '\n') {
++                at_line_start = true;
++            }
++        }
++    }
++
++    guard.set_display(DISPLAY_TYPE_RESET);
++    guard.flush();
++
++    // Clear buffer after flush
++    segments_.clear();
++}
++
++void subagent_output_buffer::clear() {
++    std::lock_guard<std::mutex> lock(buffer_mutex_);
++    segments_.clear();
++}
++
++bool subagent_output_buffer::empty() const {
++    std::lock_guard<std::mutex> lock(buffer_mutex_);
++    return segments_.empty();
++}
++
++//
++// subagent_output_manager implementation
++//
++
++subagent_output_manager & subagent_output_manager::instance() {
++    static subagent_output_manager instance;
++    return instance;
++}
++
++subagent_output_buffer * subagent_output_manager::create_buffer(const std::string & task_id) {
++    std::lock_guard<std::mutex> lock(buffers_mutex_);
++
++    auto buffer = std::make_unique<subagent_output_buffer>(task_id);
++    auto * ptr = buffer.get();
++    buffers_[task_id] = std::move(buffer);
++    return ptr;
++}
++
++subagent_output_buffer * subagent_output_manager::get_buffer(const std::string & task_id) {
++    std::lock_guard<std::mutex> lock(buffers_mutex_);
++
++    auto it = buffers_.find(task_id);
++    if (it == buffers_.end()) {
++        return nullptr;
++    }
++    return it->second.get();
++}
++
++void subagent_output_manager::remove_buffer(const std::string & task_id) {
++    std::lock_guard<std::mutex> lock(buffers_mutex_);
++    buffers_.erase(task_id);
++}
++
++void subagent_output_manager::flush_all() {
++    std::lock_guard<std::mutex> lock(buffers_mutex_);
++
++    for (auto & [id, buffer] : buffers_) {
++        buffer->flush(true);
++    }
++}
++
++size_t subagent_output_manager::active_count() const {
++    std::lock_guard<std::mutex> lock(buffers_mutex_);
++    return buffers_.size();
++}
+diff --git a/tools/agent/subagent/subagent-output.h b/tools/agent/subagent/subagent-output.h
+new file mode 100644
+index 000000000..e7fc5b4f7
+--- /dev/null
++++ b/tools/agent/subagent/subagent-output.h
+@@ -0,0 +1,74 @@
++#pragma once
++
++#include "console.h"
++
++#include <map>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <vector>
++
++// Represents a single output segment with display type
++struct output_segment {
++    display_type type = DISPLAY_TYPE_RESET;
++    std::string content;
++};
++
++// Buffered output for a single subagent task
++// Collects output segments and flushes them atomically to console
++class subagent_output_buffer {
++public:
++    explicit subagent_output_buffer(const std::string & task_id);
++
++    // Buffer text with a display type
++    void write(display_type type, const char * fmt, ...);
++
++    // Buffer text without changing display type (uses DISPLAY_TYPE_RESET)
++    void write(const char * fmt, ...);
++
++    // Flush all buffered content atomically to console
++    // Optionally prefix each line with task ID
++    void flush(bool with_task_prefix = true);
++
++    // Clear buffer without flushing
++    void clear();
++
++    // Check if buffer has content
++    bool empty() const;
++
++    // Get task ID
++    const std::string & task_id() const { return task_id_; }
++
++private:
++    std::string task_id_;
++    mutable std::mutex buffer_mutex_;
++    std::vector<output_segment> segments_;
++};
++
++// Manager for all active subagent output buffers
++// Thread-safe singleton
++class subagent_output_manager {
++public:
++    static subagent_output_manager & instance();
++
++    // Create buffer for a new task (returns raw pointer, manager owns the buffer)
++    subagent_output_buffer * create_buffer(const std::string & task_id);
++
++    // Get buffer for an existing task (returns nullptr if not found)
++    subagent_output_buffer * get_buffer(const std::string & task_id);
++
++    // Remove and destroy buffer for a task
++    void remove_buffer(const std::string & task_id);
++
++    // Flush all buffers (for status display or shutdown)
++    void flush_all();
++
++    // Get count of active buffers
++    size_t active_count() const;
++
++private:
++    subagent_output_manager() = default;
++
++    mutable std::mutex buffers_mutex_;
++    std::map<std::string, std::unique_ptr<subagent_output_buffer>> buffers_;
++};
+diff --git a/tools/agent/subagent/subagent-runner.cpp b/tools/agent/subagent/subagent-runner.cpp
+index 12ddd107d..7d4a8c496 100644
+--- a/tools/agent/subagent/subagent-runner.cpp
++++ b/tools/agent/subagent/subagent-runner.cpp
+@@ -1,5 +1,6 @@
+ #include "subagent-runner.h"
+ #include "subagent-display.h"
++#include "subagent-output.h"
+ #include "../agent-loop.h"
+ 
+ #include "common.h"
+@@ -23,11 +24,21 @@ std::string subagent_runner::build_system_prompt(subagent_type type) const {
+     const auto & config = get_subagent_config(type);
+ 
+     std::ostringstream prompt;
+-    prompt << "You are a specialized " << config.name << " subagent.\n\n";
++
++    // Start with parent's base prompt to enable KV cache prefix sharing
++    // The server's prompt cache will detect the common prefix and reuse cached tokens
++    if (!parent_tool_ctx_.base_system_prompt.empty()) {
++        prompt << parent_tool_ctx_.base_system_prompt;
++        prompt << "# Subagent Mode: " << config.name << "\n\n";
++    } else {
++        // Fallback if no base prompt (shouldn't happen in normal operation)
++        prompt << "You are a specialized " << config.name << " subagent.\n\n";
++    }
++
+     prompt << config.description << "\n\n";
+ 
+-    // Add tool restrictions
+-    prompt << "# Available Tools\n\n";
++    // Add tool restrictions (overrides base prompt's tool list)
++    prompt << "## Tools Available in This Mode\n\n";
+     prompt << "You have access to: ";
+     bool first = true;
+     for (const auto & tool : config.allowed_tools) {
+@@ -115,13 +126,29 @@ std::string subagent_runner::generate_task_id() {
+ }
+ 
+ subagent_result subagent_runner::run(const subagent_params & params) {
++    // Synchronous run uses direct console output (no buffer)
++    return run_internal(params, nullptr);
++}
++
++subagent_result subagent_runner::run_internal(const subagent_params & params,
++                                               subagent_output_buffer * buffer) {
+     subagent_result result;
+     const auto & type_config = get_subagent_config(params.type);
+ 
+     // Start display scope
++    // If buffer is provided (background mode), output goes to buffer
++    // Otherwise (synchronous mode), output goes directly to console
+     auto & display = subagent_display::instance();
+-    subagent_display::scope display_scope(display, params.description.empty() ? "subagent" : params.description,
+-                                           params.type, params.prompt.substr(0, 60) + (params.prompt.length() > 60 ? "..." : ""));
++    std::string desc = params.description.empty() ? "subagent" : params.description;
++    std::string prompt_preview = params.prompt.substr(0, 60) + (params.prompt.length() > 60 ? "..." : "");
++
++    // Use the appropriate constructor based on whether we have a buffer
++    std::unique_ptr<subagent_display::scope> display_scope;
++    if (buffer) {
++        display_scope = std::make_unique<subagent_display::scope>(display, desc, params.type, prompt_preview, buffer);
++    } else {
++        display_scope = std::make_unique<subagent_display::scope>(display, desc, params.type, prompt_preview);
++    }
+ 
+     auto start_time = std::chrono::steady_clock::now();
+ 
+@@ -144,7 +171,7 @@ subagent_result subagent_runner::run(const subagent_params & params) {
+     auto tool_callback = [&display_scope, &result](const std::string & tool_name,
+                                                     const std::string & args_summary,
+                                                     int elapsed_ms) {
+-        display_scope.report_tool_call(tool_name, args_summary, elapsed_ms);
++        display_scope->report_tool_call(tool_name, args_summary, elapsed_ms);
+         // Also track in result
+         std::ostringstream summary;
+         summary << tool_name << " (" << elapsed_ms << "ms)";
+@@ -166,7 +193,7 @@ subagent_result subagent_runner::run(const subagent_params & params) {
+     auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time).count();
+ 
+     // Report completion
+-    display_scope.report_done(static_cast<int>(elapsed_ms));
++    display_scope->report_done(static_cast<int>(elapsed_ms));
+ 
+     // Convert result
+     result.iterations = loop_result.iterations;
+@@ -206,6 +233,10 @@ subagent_result subagent_runner::run(const subagent_params & params) {
+ std::string subagent_runner::start_background(const subagent_params & params) {
+     std::string task_id = generate_task_id();
+ 
++    // Create output buffer for this background task
++    auto & output_mgr = subagent_output_manager::instance();
++    subagent_output_buffer * buffer = output_mgr.create_buffer(task_id);
++
+     auto task = std::make_unique<subagent_task>();
+     task->id = task_id;
+     task->params = params;
+@@ -213,17 +244,24 @@ std::string subagent_runner::start_background(const subagent_params & params) {
+     // Capture what we need for the thread
+     auto * task_ptr = task.get();
+ 
+-    // Start background thread
+-    task->thread = std::thread([this, task_ptr, params]() {
++    // Start background thread with buffer for output
++    task->thread = std::thread([this, task_ptr, params, buffer, task_id]() {
+         subagent_result result;
+         try {
+-            result = this->run(params);
++            result = this->run_internal(params, buffer);
+         } catch (const std::exception & e) {
+             result.success = false;
+             result.error = std::string("Exception: ") + e.what();
+         }
++
++        // Flush buffered output before completing
++        buffer->flush(true);
++
+         task_ptr->promise.set_value(std::move(result));
+         task_ptr->complete.store(true);
++
++        // Cleanup buffer
++        subagent_output_manager::instance().remove_buffer(task_id);
+     });
+ 
+     // Store task
+diff --git a/tools/agent/subagent/subagent-runner.h b/tools/agent/subagent/subagent-runner.h
+index d5dace190..1912f42c7 100644
+--- a/tools/agent/subagent/subagent-runner.h
++++ b/tools/agent/subagent/subagent-runner.h
+@@ -16,6 +16,7 @@
+ struct server_context;
+ struct agent_config;
+ struct common_params;
++class subagent_output_buffer;
+ 
+ // Parameters for running a subagent
+ struct subagent_params {
+@@ -103,4 +104,8 @@ private:
+ 
+     // Generate unique task ID
+     static std::string generate_task_id();
++
++    // Internal run method with optional buffer for background tasks
++    subagent_result run_internal(const subagent_params & params,
++                                  subagent_output_buffer * buffer);
+ };
+diff --git a/tools/agent/tool-registry.h b/tools/agent/tool-registry.h
+index 61ee6589f..6e70d1db2 100644
+--- a/tools/agent/tool-registry.h
++++ b/tools/agent/tool-registry.h
+@@ -24,6 +24,10 @@ struct tool_context {
+     void * common_params_ptr = nullptr;    // Pointer to common_params (for model inference params)
+     void * session_stats_ptr = nullptr;    // Pointer to session_stats (for tracking subagent tokens)
+     int subagent_depth = 0;                // Current nesting depth (0 = main agent)
++
++    // Prefix caching: base system prompt shared between parent and subagents
++    // Subagent prompts start with this prefix to maximize KV cache reuse
++    std::string base_system_prompt;
+ };
+ 
+ // Result returned from tool execution
+-- 
+2.56.1
+

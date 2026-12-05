@@ -1,0 +1,1557 @@
+From 3a3a18136323c134c351a4c705d39cdb97533316 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Victor=20Mu=C5=A1tar?= <victor.mustar@gmail.com>
+Date: Thu, 8 Jan 2026 10:17:31 +0100
+Subject: [PATCH] feat(agent): add subagent support with task tool
+
+Add ability to spawn specialized subagents for autonomous task execution.
+Subagents run with restricted tool access and return results to the parent.
+
+Features:
+- Four subagent types: explore (read-only), plan, general, bash
+- Filtered tool access per subagent type
+- Bash command restrictions for read-only subagents (explore)
+- Background execution with run_in_background parameter
+- Resume functionality to check status/get results of background tasks
+- Depth limiting to prevent infinite subagent recursion
+- Visual tree rendering for nested tool calls
+- Shared interrupt flag for Ctrl+C propagation
+
+New files:
+- tools/agent/subagent/subagent-types.{h,cpp} - Type definitions
+- tools/agent/subagent/subagent-display.{h,cpp} - Visual output
+- tools/agent/subagent/subagent-runner.{h,cpp} - Execution engine
+- tools/agent/tools/tool-task.cpp - Task tool implementation
+
+Modified:
+- agent-loop: Added subagent constructor with filtered tools
+- tool-registry: Added execute_filtered() for bash restrictions
+- agent.cpp: Added --max-subagent-depth and --no-subagents flags
+- console: Added DISPLAY_TYPE_SUBAGENT
+---
+ common/console.cpp                        |   4 +
+ common/console.h                          |   3 +-
+ tools/agent/CMakeLists.txt                |   4 +
+ tools/agent/agent-loop.cpp                | 143 +++++++---
+ tools/agent/agent-loop.h                  |  29 ++
+ tools/agent/agent.cpp                     |  33 +++
+ tools/agent/subagent/subagent-display.cpp | 139 +++++++++
+ tools/agent/subagent/subagent-display.h   |  72 +++++
+ tools/agent/subagent/subagent-runner.cpp  | 331 ++++++++++++++++++++++
+ tools/agent/subagent/subagent-runner.h    | 101 +++++++
+ tools/agent/subagent/subagent-types.cpp   |  90 ++++++
+ tools/agent/subagent/subagent-types.h     |  34 +++
+ tools/agent/tool-registry.cpp             |  38 +++
+ tools/agent/tool-registry.h               |  16 ++
+ tools/agent/tools/tool-task.cpp           | 213 ++++++++++++++
+ 15 files changed, 1216 insertions(+), 34 deletions(-)
+ create mode 100644 tools/agent/subagent/subagent-display.cpp
+ create mode 100644 tools/agent/subagent/subagent-display.h
+ create mode 100644 tools/agent/subagent/subagent-runner.cpp
+ create mode 100644 tools/agent/subagent/subagent-runner.h
+ create mode 100644 tools/agent/subagent/subagent-types.cpp
+ create mode 100644 tools/agent/subagent/subagent-types.h
+ create mode 100644 tools/agent/tools/tool-task.cpp
+
+diff --git a/common/console.cpp b/common/console.cpp
+index afa0f9664..857e94845 100644
+--- a/common/console.cpp
++++ b/common/console.cpp
+@@ -200,6 +200,10 @@ namespace console {
+                     break;
+                 case DISPLAY_TYPE_ERROR:
+                     fprintf(out, ANSI_BOLD ANSI_COLOR_RED);
++                    break;
++                case DISPLAY_TYPE_SUBAGENT:
++                    fprintf(out, ANSI_BOLD ANSI_COLOR_CYAN);
++                    break;
+             }
+             current_display = display;
+             fflush(out);
+diff --git a/common/console.h b/common/console.h
+index fad6d3953..6d0db6420 100644
+--- a/common/console.h
++++ b/common/console.h
+@@ -12,7 +12,8 @@ enum display_type {
+     DISPLAY_TYPE_PROMPT,
+     DISPLAY_TYPE_REASONING,
+     DISPLAY_TYPE_USER_INPUT,
+-    DISPLAY_TYPE_ERROR
++    DISPLAY_TYPE_ERROR,
++    DISPLAY_TYPE_SUBAGENT
+ };
+ 
+ namespace console {
+diff --git a/tools/agent/CMakeLists.txt b/tools/agent/CMakeLists.txt
+index 9d7072317..6d8c36369 100644
+--- a/tools/agent/CMakeLists.txt
++++ b/tools/agent/CMakeLists.txt
+@@ -7,11 +7,15 @@ set(AGENT_SOURCES
+     permission.cpp
+     skills/skills-manager.cpp
+     agents-md/agents-md-manager.cpp
++    subagent/subagent-types.cpp
++    subagent/subagent-display.cpp
++    subagent/subagent-runner.cpp
+     tools/tool-bash.cpp
+     tools/tool-read.cpp
+     tools/tool-write.cpp
+     tools/tool-edit.cpp
+     tools/tool-glob.cpp
++    tools/tool-task.cpp
+ )
+ 
+ # MCP support only available on Unix (uses fork, pipe, poll)
+diff --git a/tools/agent/agent-loop.cpp b/tools/agent/agent-loop.cpp
+index 465aa35a2..04fc2d700 100644
+--- a/tools/agent/agent-loop.cpp
++++ b/tools/agent/agent-loop.cpp
+@@ -45,6 +45,7 @@ agent_loop::agent_loop(server_context & server_ctx,
+                        const agent_config & config,
+                        std::atomic<bool> & is_interrupted)
+     : server_ctx_(server_ctx)
++    , params_(&params)
+     , config_(config)
+     , is_interrupted_(is_interrupted)
+     , messages_(json::array())
+@@ -65,6 +66,12 @@ agent_loop::agent_loop(server_context & server_ctx,
+     tool_ctx_.is_interrupted = &is_interrupted_;
+     tool_ctx_.timeout_ms = config.tool_timeout_ms;
+ 
++    // Subagent support: store pointers to server context and config
++    tool_ctx_.server_ctx_ptr = &server_ctx_;
++    tool_ctx_.agent_config_ptr = const_cast<agent_config *>(&config_);
++    tool_ctx_.common_params_ptr = const_cast<common_params *>(&params);
++    tool_ctx_.subagent_depth = 0;
++
+     // Set up permission manager
+     permission_mgr_.set_project_root(tool_ctx_.working_dir);
+     permission_mgr_.set_yolo_mode(config.yolo_mode);
+@@ -218,6 +225,59 @@ If a skill has `<allowed_tools>`, it declares which tools it needs. This helps y
+     });
+ }
+ 
++// Constructor for subagents with filtered tools and custom system prompt
++agent_loop::agent_loop(server_context & server_ctx,
++                       const common_params & params,
++                       const agent_config & config,
++                       std::atomic<bool> & is_interrupted,
++                       const std::set<std::string> & allowed_tools,
++                       const std::vector<std::string> & bash_patterns,
++                       const std::string & custom_system_prompt,
++                       int subagent_depth,
++                       tool_call_callback on_tool_call)
++    : server_ctx_(server_ctx)
++    , params_(&params)
++    , config_(config)
++    , is_interrupted_(is_interrupted)
++    , messages_(json::array())
++    , allowed_tools_(allowed_tools)
++    , bash_patterns_(bash_patterns)
++    , on_tool_call_(on_tool_call)
++    , is_subagent_(true)
++{
++    // Initialize task defaults from params
++    task_defaults_.sampling    = params.sampling;
++    task_defaults_.speculative = params.speculative;
++    task_defaults_.n_keep      = params.n_keep;
++    task_defaults_.n_predict   = params.n_predict;
++    task_defaults_.antiprompt  = params.antiprompt;
++    task_defaults_.stream      = true;
++    task_defaults_.timings_per_token = true;
++    task_defaults_.oaicompat_chat_syntax.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
++    task_defaults_.oaicompat_chat_syntax.parse_tool_calls = true;
++
++    // Initialize tool context
++    tool_ctx_.working_dir = config.working_dir.empty() ? "." : config.working_dir;
++    tool_ctx_.is_interrupted = &is_interrupted_;
++    tool_ctx_.timeout_ms = config.tool_timeout_ms;
++
++    // Subagent support: store pointers to server context and config
++    tool_ctx_.server_ctx_ptr = &server_ctx_;
++    tool_ctx_.agent_config_ptr = const_cast<agent_config *>(&config_);
++    tool_ctx_.common_params_ptr = const_cast<common_params *>(&params);
++    tool_ctx_.subagent_depth = subagent_depth;
++
++    // Set up permission manager
++    permission_mgr_.set_project_root(tool_ctx_.working_dir);
++    permission_mgr_.set_yolo_mode(config.yolo_mode);
++
++    // Use custom system prompt provided by caller
++    messages_.push_back({
++        {"role", "system"},
++        {"content", custom_system_prompt}
++    });
++}
++
+ void agent_loop::clear() {
+     // Keep system prompt, clear rest
+     if (messages_.size() > 1) {
+@@ -237,7 +297,10 @@ common_chat_msg agent_loop::generate_completion(result_timings & out_timings) {
+         task.params    = task_defaults_;
+ 
+         // Build tools JSON in OAI-compatible format
+-        auto chat_tools = tool_registry::instance().to_chat_tools();
++        // Subagents use filtered tools, main agent uses all tools
++        auto chat_tools = allowed_tools_.empty()
++            ? tool_registry::instance().to_chat_tools()
++            : tool_registry::instance().to_chat_tools_filtered(allowed_tools_);
+         json tools_json = common_chat_tools_to_json_oaicompat<json>(chat_tools);
+ 
+         // Pass both messages and tools as extended cli_input format
+@@ -446,54 +509,68 @@ tool_result agent_loop::execute_tool_call(const common_chat_tool_call & call) {
+     // Record this call
+     permission_mgr_.record_tool_call(call.name, args_hash);
+ 
+-    // Display tool execution
+-    console::set_display(DISPLAY_TYPE_INFO);
+-    console::log("\n› %s ", call.name.c_str());
+-    console::spinner::start();
+-    console::set_display(DISPLAY_TYPE_RESET);
++    // Display tool execution (only for main agent)
++    if (!is_subagent_) {
++        console::set_display(DISPLAY_TYPE_INFO);
++        console::log("\n› %s ", call.name.c_str());
++        console::spinner::start();
++        console::set_display(DISPLAY_TYPE_RESET);
++    }
+ 
+     // Execute the tool with timing
++    // Use filtered execution for subagents with bash restrictions (e.g., read-only explore)
+     auto start_time = std::chrono::steady_clock::now();
+-    tool_result result = registry.execute(call.name, args, tool_ctx_);
++    tool_result result = bash_patterns_.empty()
++        ? registry.execute(call.name, args, tool_ctx_)
++        : registry.execute_filtered(call.name, args, tool_ctx_, bash_patterns_);
+     auto end_time = std::chrono::steady_clock::now();
+     auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time).count();
+ 
+-    console::spinner::stop();
++    if (!is_subagent_) {
++        console::spinner::stop();
+ 
+-    // Display result summary
+-    if (result.success) {
+-        // Truncate long output for display
+-        std::string display_output = result.output;
+-        if (display_output.length() > 500) {
+-            display_output = display_output.substr(0, 500) + "\n... (truncated)";
+-        }
+-        console::log("%s\n", display_output.c_str());
+-    } else {
+-        // Show output if available (e.g., bash stderr), plus error if set
+-        if (!result.output.empty()) {
++        // Display result summary
++        if (result.success) {
++            // Truncate long output for display
+             std::string display_output = result.output;
+             if (display_output.length() > 500) {
+                 display_output = display_output.substr(0, 500) + "\n... (truncated)";
+             }
+-            console::error("%s\n", display_output.c_str());
++            console::log("%s\n", display_output.c_str());
++        } else {
++            // Show output if available (e.g., bash stderr), plus error if set
++            if (!result.output.empty()) {
++                std::string display_output = result.output;
++                if (display_output.length() > 500) {
++                    display_output = display_output.substr(0, 500) + "\n... (truncated)";
++                }
++                console::error("%s\n", display_output.c_str());
++            }
++            if (!result.error.empty()) {
++                console::error("Error: %s\n", result.error.c_str());
++            }
++            if (result.output.empty() && result.error.empty()) {
++                console::error("Error: Tool failed with no output\n");
++            }
+         }
+-        if (!result.error.empty()) {
+-            console::error("Error: %s\n", result.error.c_str());
++
++        // Display elapsed time
++        console::set_display(DISPLAY_TYPE_INFO);
++        if (elapsed_ms < 1000) {
++            console::log("└─ %lldms\n", (long long)elapsed_ms);
++        } else {
++            console::log("└─ %.1fs\n", elapsed_ms / 1000.0);
+         }
+-        if (result.output.empty() && result.error.empty()) {
+-            console::error("Error: Tool failed with no output\n");
++        console::set_display(DISPLAY_TYPE_RESET);
++    } else if (on_tool_call_) {
++        // Report to parent via callback for subagents
++        std::string args_summary = call.arguments;
++        if (args_summary.length() > 60) {
++            args_summary = args_summary.substr(0, 60) + "...";
+         }
++        on_tool_call_(call.name, args_summary, static_cast<int>(elapsed_ms));
+     }
+ 
+-    // Display elapsed time
+-    console::set_display(DISPLAY_TYPE_INFO);
+-    if (elapsed_ms < 1000) {
+-        console::log("└─ %lldms\n", (long long)elapsed_ms);
+-    } else {
+-        console::log("└─ %.1fs\n", elapsed_ms / 1000.0);
+-    }
+-    console::set_display(DISPLAY_TYPE_RESET);
+-
+     return result;
+ }
+ 
+diff --git a/tools/agent/agent-loop.h b/tools/agent/agent-loop.h
+index 53c9f53d9..efb2990cf 100644
+--- a/tools/agent/agent-loop.h
++++ b/tools/agent/agent-loop.h
+@@ -10,11 +10,17 @@
+ #include <nlohmann/json.hpp>
+ 
+ #include <atomic>
++#include <functional>
++#include <set>
+ #include <string>
+ #include <vector>
+ 
+ using json = nlohmann::ordered_json;
+ 
++// Callback for reporting tool calls (used by subagents to report to parent display)
++// Parameters: tool_name, args_summary, elapsed_ms
++using tool_call_callback = std::function<void(const std::string &, const std::string &, int)>;
++
+ // Stop reasons for the agent loop
+ enum class agent_stop_reason {
+     COMPLETED,        // Model finished without tool calls
+@@ -60,11 +66,23 @@ struct session_stats {
+ // The main agent loop class
+ class agent_loop {
+ public:
++    // Standard constructor for main agent
+     agent_loop(server_context & server_ctx,
+                const common_params & params,
+                const agent_config & config,
+                std::atomic<bool> & is_interrupted);
+ 
++    // Constructor for subagents with filtered tools and custom system prompt
++    agent_loop(server_context & server_ctx,
++               const common_params & params,
++               const agent_config & config,
++               std::atomic<bool> & is_interrupted,
++               const std::set<std::string> & allowed_tools,
++               const std::vector<std::string> & bash_patterns,  // For read-only bash filtering
++               const std::string & custom_system_prompt,
++               int subagent_depth,
++               tool_call_callback on_tool_call = nullptr);
++
+     // Run the agent loop with an initial user prompt
+     agent_loop_result run(const std::string & user_prompt);
+ 
+@@ -90,6 +108,7 @@ private:
+                                   const tool_result & result);
+ 
+     server_context & server_ctx_;
++    const common_params * params_;  // Stored for subagent construction
+     agent_config config_;
+     std::atomic<bool> & is_interrupted_;
+ 
+@@ -98,4 +117,14 @@ private:
+     permission_manager permission_mgr_;
+     tool_context tool_ctx_;
+     session_stats stats_;
++
++    // Subagent support
++    std::set<std::string> allowed_tools_;     // Empty = all tools allowed
++    std::vector<std::string> bash_patterns_;  // Allowed bash command prefixes (for read-only subagents)
++    tool_call_callback on_tool_call_;         // Optional callback for tool reporting
++    bool is_subagent_ = false;                // True if this is a subagent
++
++    // Common initialization logic
++    void init_common(const common_params & params);
++    void init_system_prompt(const std::string & custom_system_prompt = "");
+ };
+diff --git a/tools/agent/agent.cpp b/tools/agent/agent.cpp
+index ef6bb4da7..dcc147157 100644
+--- a/tools/agent/agent.cpp
++++ b/tools/agent/agent.cpp
+@@ -7,6 +7,7 @@
+ #include "permission.h"
+ #include "skills/skills-manager.h"
+ #include "agents-md/agents-md-manager.h"
++#include "subagent/subagent-display.h"
+ 
+ #ifndef _WIN32
+ #include "mcp/mcp-server-manager.h"
+@@ -107,6 +108,7 @@ int main(int argc, char ** argv) {
+     bool enable_skills = true;
+     bool enable_agents_md = true;
+     std::vector<std::string> extra_skills_paths;
++    int max_subagent_depth = 1;  // Default: allow 1 level of subagent nesting
+ 
+     for (int i = 1; i < argc; i++) {
+         std::string arg = argv[i];
+@@ -167,6 +169,34 @@ int main(int argc, char ** argv) {
+                 fprintf(stderr, "--max-iterations requires a value\n");
+                 return 1;
+             }
++        } else if (arg == "--max-subagent-depth") {
++            if (i + 1 < argc) {
++                try {
++                    max_subagent_depth = std::stoi(argv[i + 1]);
++                    if (max_subagent_depth < 0) max_subagent_depth = 0;
++                    if (max_subagent_depth > 5) max_subagent_depth = 5;
++                } catch (...) {
++                    fprintf(stderr, "Invalid --max-subagent-depth value: %s\n", argv[i + 1]);
++                    return 1;
++                }
++                // Remove both the flag and its value
++                for (int j = i; j < argc - 2; j++) {
++                    argv[j] = argv[j + 2];
++                }
++                argc -= 2;
++                i--;  // Re-check this position
++            } else {
++                fprintf(stderr, "--max-subagent-depth requires a value\n");
++                return 1;
++            }
++        } else if (arg == "--no-subagents") {
++            max_subagent_depth = 0;
++            // Remove from argv
++            for (int j = i; j < argc - 1; j++) {
++                argv[j] = argv[j + 1];
++            }
++            argc--;
++            i--;  // Re-check this position
+         }
+     }
+ 
+@@ -296,6 +326,9 @@ int main(int argc, char ** argv) {
+     config.enable_agents_md = enable_agents_md;
+     config.agents_md_prompt_section = agents_md_mgr.generate_prompt_section();
+ 
++    // Configure subagent support
++    subagent_display::instance().set_max_depth(max_subagent_depth);
++
+     // Create agent loop
+     agent_loop agent(ctx_server, params, config, g_is_interrupted);
+ 
+diff --git a/tools/agent/subagent/subagent-display.cpp b/tools/agent/subagent/subagent-display.cpp
+new file mode 100644
+index 000000000..e447e1642
+--- /dev/null
++++ b/tools/agent/subagent/subagent-display.cpp
+@@ -0,0 +1,139 @@
++#include "subagent-display.h"
++#include "console.h"
++
++#include <sstream>
++
++// Tree drawing characters (UTF-8)
++static const char * TREE_CORNER_TOP    = "\xE2\x94\x8C";  // ┌
++static const char * TREE_VERTICAL      = "\xE2\x94\x82";  // │
++static const char * TREE_TEE           = "\xE2\x94\x9C";  // ├
++static const char * TREE_CORNER_BOTTOM = "\xE2\x94\x94";  // └
++static const char * TREE_HORIZONTAL    = "\xE2\x94\x80";  // ─
++static const char * ARROW_RIGHT        = "\xE2\x80\xBA";  // ›
++
++std::string subagent_indent_prefix(int depth) {
++    if (depth <= 0) {
++        return "";
++    }
++    std::string prefix;
++    for (int i = 0; i < depth; i++) {
++        prefix += TREE_VERTICAL;
++        prefix += "   ";
++    }
++    return prefix;
++}
++
++subagent_display & subagent_display::instance() {
++    static subagent_display inst;
++    return inst;
++}
++
++void subagent_display::print_header(int depth, const std::string & icon,
++                                     const std::string & name,
++                                     const std::string & type_name,
++                                     const std::string & description) {
++    std::string prefix = subagent_indent_prefix(depth);
++
++    // Print: ┌── ⚡ name (type)
++    console::log("\n%s%s%s%s ", prefix.c_str(), TREE_CORNER_TOP, TREE_HORIZONTAL, TREE_HORIZONTAL);
++    console::log("%s ", icon.c_str());
++    console::set_display(DISPLAY_TYPE_SUBAGENT);
++    console::log("%s", name.c_str());
++    console::set_display(DISPLAY_TYPE_RESET);
++    console::set_display(DISPLAY_TYPE_REASONING);
++    console::log(" (%s)\n", type_name.c_str());
++    console::set_display(DISPLAY_TYPE_RESET);
++
++    // Print description if provided
++    if (!description.empty()) {
++        console::log("%s%s   ", prefix.c_str(), TREE_VERTICAL);
++        console::set_display(DISPLAY_TYPE_REASONING);
++        console::log("%s\n", description.c_str());
++        console::set_display(DISPLAY_TYPE_RESET);
++    }
++}
++
++void subagent_display::print_tool_call(int depth, const std::string & tool_name,
++                                        const std::string & args_summary,
++                                        int elapsed_ms) {
++    std::string prefix = subagent_indent_prefix(depth);
++
++    // Print: │   ├─› tool_name args (timing)
++    console::log("%s%s   %s%s%s ", prefix.c_str(), TREE_VERTICAL, TREE_TEE, TREE_HORIZONTAL, ARROW_RIGHT);
++    console::set_display(DISPLAY_TYPE_INFO);
++    console::log("%s", tool_name.c_str());
++    console::set_display(DISPLAY_TYPE_RESET);
++
++    if (!args_summary.empty()) {
++        console::log(" %s", args_summary.c_str());
++    }
++
++    console::log(" ");
++    console::set_display(DISPLAY_TYPE_REASONING);
++    if (elapsed_ms < 1000) {
++        console::log("(%dms)", elapsed_ms);
++    } else {
++        console::log("(%.1fs)", elapsed_ms / 1000.0);
++    }
++    console::set_display(DISPLAY_TYPE_RESET);
++    console::log("\n");
++}
++
++void subagent_display::print_done(int depth, int elapsed_ms) {
++    std::string prefix = subagent_indent_prefix(depth);
++
++    // Print: │   └── done (timing)
++    console::log("%s%s   %s%s%s ", prefix.c_str(), TREE_VERTICAL, TREE_CORNER_BOTTOM, TREE_HORIZONTAL, TREE_HORIZONTAL);
++    console::set_display(DISPLAY_TYPE_INFO);
++    console::log("done");
++    console::set_display(DISPLAY_TYPE_RESET);
++
++    if (elapsed_ms > 0) {
++        console::log(" ");
++        console::set_display(DISPLAY_TYPE_REASONING);
++        if (elapsed_ms < 1000) {
++            console::log("(%dms)", elapsed_ms);
++        } else {
++            console::log("(%.1fs)", elapsed_ms / 1000.0);
++        }
++        console::set_display(DISPLAY_TYPE_RESET);
++    }
++    console::log("\n");
++}
++
++// scope implementation
++
++subagent_display::scope::scope(subagent_display & display,
++                                const std::string & name,
++                                subagent_type type,
++                                const std::string & description)
++    : display_(display)
++{
++    std::lock_guard<std::mutex> lock(display_.mtx_);
++    depth_ = display_.depth_.fetch_add(1);
++
++    const auto & config = get_subagent_config(type);
++    display_.print_header(depth_, config.icon, name, config.name, description);
++}
++
++subagent_display::scope::~scope() {
++    std::lock_guard<std::mutex> lock(display_.mtx_);
++    display_.depth_.fetch_sub(1);
++
++    if (!done_reported_) {
++        display_.print_done(depth_, 0);
++    }
++}
++
++void subagent_display::scope::report_tool_call(const std::string & tool_name,
++                                                const std::string & args_summary,
++                                                int elapsed_ms) {
++    std::lock_guard<std::mutex> lock(display_.mtx_);
++    display_.print_tool_call(depth_, tool_name, args_summary, elapsed_ms);
++}
++
++void subagent_display::scope::report_done(int elapsed_ms) {
++    std::lock_guard<std::mutex> lock(display_.mtx_);
++    display_.print_done(depth_, elapsed_ms);
++    done_reported_ = true;
++}
+diff --git a/tools/agent/subagent/subagent-display.h b/tools/agent/subagent/subagent-display.h
+new file mode 100644
+index 000000000..709914a7f
+--- /dev/null
++++ b/tools/agent/subagent/subagent-display.h
+@@ -0,0 +1,72 @@
++#pragma once
++
++#include "subagent-types.h"
++
++#include <atomic>
++#include <mutex>
++#include <string>
++
++// Manages nested visual output for subagent execution
++class subagent_display {
++public:
++    // RAII class for managing a subagent display scope
++    class scope {
++    public:
++        scope(subagent_display & display,
++              const std::string & name,
++              subagent_type type,
++              const std::string & description);
++        ~scope();
++
++        // Prevent copying
++        scope(const scope &) = delete;
++        scope & operator=(const scope &) = delete;
++
++        // Report a tool call within this subagent
++        void report_tool_call(const std::string & tool_name,
++                              const std::string & args_summary,
++                              int elapsed_ms);
++
++        // Report completion with timing
++        void report_done(int elapsed_ms);
++
++    private:
++        subagent_display & display_;
++        int depth_;
++        bool done_reported_ = false;
++    };
++
++    // Get singleton instance
++    static subagent_display & instance();
++
++    // Current nesting depth (0 = main agent)
++    int depth() const { return depth_.load(); }
++
++    // Check if subagents can be spawned (depth < max_depth)
++    bool can_spawn() const { return depth_.load() < max_depth_; }
++
++    // Set max depth (default 1)
++    void set_max_depth(int d) { max_depth_ = d; }
++
++    // Get max depth
++    int max_depth() const { return max_depth_; }
++
++private:
++    subagent_display() = default;
++
++    std::mutex mtx_;
++    std::atomic<int> depth_{0};
++    int max_depth_ = 1;
++
++    // Print tree characters for current depth
++    void print_header(int depth, const std::string & icon, const std::string & name,
++                      const std::string & type_name, const std::string & description);
++    void print_tool_call(int depth, const std::string & tool_name,
++                         const std::string & args_summary, int elapsed_ms);
++    void print_done(int depth, int elapsed_ms);
++
++    friend class scope;
++};
++
++// Helper: generate indentation prefix for given depth
++std::string subagent_indent_prefix(int depth);
+diff --git a/tools/agent/subagent/subagent-runner.cpp b/tools/agent/subagent/subagent-runner.cpp
+new file mode 100644
+index 000000000..575a7efa1
+--- /dev/null
++++ b/tools/agent/subagent/subagent-runner.cpp
+@@ -0,0 +1,331 @@
++#include "subagent-runner.h"
++#include "subagent-display.h"
++#include "../agent-loop.h"
++
++#include "common.h"
++
++#include <chrono>
++#include <random>
++#include <sstream>
++
++subagent_runner::subagent_runner(server_context & server_ctx,
++                                  const agent_config & parent_config,
++                                  const common_params & params,
++                                  const tool_context & parent_tool_ctx)
++    : server_ctx_(server_ctx)
++    , parent_config_(parent_config)
++    , params_(params)
++    , parent_tool_ctx_(parent_tool_ctx)
++{
++}
++
++std::string subagent_runner::build_system_prompt(subagent_type type) const {
++    const auto & config = get_subagent_config(type);
++
++    std::ostringstream prompt;
++    prompt << "You are a specialized " << config.name << " subagent.\n\n";
++    prompt << config.description << "\n\n";
++
++    // Add tool restrictions
++    prompt << "# Available Tools\n\n";
++    prompt << "You have access to: ";
++    bool first = true;
++    for (const auto & tool : config.allowed_tools) {
++        if (!first) {
++            prompt << ", ";
++        }
++        prompt << tool;
++        first = false;
++    }
++    prompt << "\n\n";
++
++    // Add behavior guidelines based on type
++    switch (type) {
++        case subagent_type::EXPLORE:
++            prompt << R"(# Guidelines
++
++You are in READ-ONLY mode. Your task is to explore and understand the codebase.
++
++- Use `glob` to find files matching patterns
++- Use `read` to examine file contents
++- Use `bash` ONLY for read-only commands: ls, cat, head, tail, grep, find, git status, git log, git diff
++- DO NOT modify any files
++- DO NOT run destructive commands
++
++Be thorough but efficient. Report what you find clearly.
++)";
++            break;
++
++        case subagent_type::PLAN:
++            prompt << R"(# Guidelines
++
++You are a planning agent. Your task is to design an implementation approach.
++
++- Use `glob` and `read` to understand existing code structure
++- Identify patterns and conventions in the codebase
++- Consider edge cases and potential issues
++- Provide a clear, actionable plan
++
++Output a structured plan with:
++1. Overview of the approach
++2. Files to modify/create
++3. Step-by-step implementation details
++4. Potential risks or considerations
++)";
++            break;
++
++        case subagent_type::GENERAL:
++            prompt << R"(# Guidelines
++
++You are a general-purpose task agent. Complete the assigned task efficiently.
++
++- Read files before modifying them
++- Make targeted edits rather than full rewrites
++- Test changes when possible
++- Report what you accomplished
++)";
++            break;
++
++        case subagent_type::BASH:
++            prompt << R"(# Guidelines
++
++You are a command execution agent. Run shell commands to complete the task.
++
++- Execute commands carefully
++- Check command output for errors
++- Report results clearly
++)";
++            break;
++    }
++
++    return prompt.str();
++}
++
++std::string subagent_runner::generate_task_id() {
++    static std::random_device rd;
++    static std::mt19937 gen(rd());
++    static std::uniform_int_distribution<> dis(0, 35);
++
++    const char charset[] = "0123456789abcdefghijklmnopqrstuvwxyz";
++    std::string id = "task-";
++    for (int i = 0; i < 8; ++i) {
++        id += charset[dis(gen)];
++    }
++    return id;
++}
++
++subagent_result subagent_runner::run(const subagent_params & params) {
++    subagent_result result;
++    const auto & type_config = get_subagent_config(params.type);
++
++    // Start display scope
++    auto & display = subagent_display::instance();
++    subagent_display::scope display_scope(display, params.description.empty() ? "subagent" : params.description,
++                                           params.type, params.prompt.substr(0, 60) + (params.prompt.length() > 60 ? "..." : ""));
++
++    auto start_time = std::chrono::steady_clock::now();
++
++    // Create subagent config with restricted iterations
++    agent_config subagent_config = parent_config_;
++    subagent_config.max_iterations = type_config.max_iterations;
++    subagent_config.verbose = false;  // Suppress verbose output in subagent
++    subagent_config.enable_skills = false;  // No skills for subagents
++    subagent_config.enable_agents_md = false;  // No agents.md for subagents
++    subagent_config.skills_prompt_section = "";
++    subagent_config.agents_md_prompt_section = "";
++
++    // Use parent's interrupted flag so Ctrl+C stops subagents too
++    // Note: parent_tool_ctx_.is_interrupted is set by the parent agent_loop
++
++    // Build system prompt
++    std::string system_prompt = build_system_prompt(params.type);
++
++    // Create tool call callback to report to display
++    auto tool_callback = [&display_scope, &result](const std::string & tool_name,
++                                                    const std::string & args_summary,
++                                                    int elapsed_ms) {
++        display_scope.report_tool_call(tool_name, args_summary, elapsed_ms);
++        // Also track in result
++        std::ostringstream summary;
++        summary << tool_name << " (" << elapsed_ms << "ms)";
++        result.tool_calls_summary.push_back(summary.str());
++    };
++
++    // Create nested agent_loop with filtered tools
++    // Pass incremented depth to prevent infinite subagent recursion
++    // Pass bash_patterns to enforce read-only restrictions for EXPLORE subagents
++    int new_depth = parent_tool_ctx_.subagent_depth + 1;
++    std::vector<std::string> bash_patterns(type_config.bash_patterns.begin(), type_config.bash_patterns.end());
++    agent_loop subagent(server_ctx_, params_, subagent_config, *parent_tool_ctx_.is_interrupted,
++                        type_config.allowed_tools, bash_patterns, system_prompt, new_depth, tool_callback);
++
++    // Run the subagent
++    agent_loop_result loop_result = subagent.run(params.prompt);
++
++    auto end_time = std::chrono::steady_clock::now();
++    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time).count();
++
++    // Report completion
++    display_scope.report_done(static_cast<int>(elapsed_ms));
++
++    // Convert result
++    result.iterations = loop_result.iterations;
++
++    switch (loop_result.stop_reason) {
++        case agent_stop_reason::COMPLETED:
++            result.success = true;
++            result.output = loop_result.final_response;
++            break;
++
++        case agent_stop_reason::MAX_ITERATIONS:
++            result.success = false;
++            result.output = loop_result.final_response;
++            result.error = "Reached maximum iterations (" + std::to_string(type_config.max_iterations) + ")";
++            break;
++
++        case agent_stop_reason::USER_CANCELLED:
++            result.success = false;
++            result.error = "User cancelled";
++            break;
++
++        case agent_stop_reason::AGENT_ERROR:
++            result.success = false;
++            result.error = "Agent error: " + loop_result.final_response;
++            break;
++    }
++
++    return result;
++}
++
++std::string subagent_runner::start_background(const subagent_params & params) {
++    std::string task_id = generate_task_id();
++
++    auto task = std::make_unique<subagent_task>();
++    task->id = task_id;
++    task->params = params;
++
++    // Capture what we need for the thread
++    auto * task_ptr = task.get();
++
++    // Start background thread
++    task->thread = std::thread([this, task_ptr, params]() {
++        subagent_result result;
++        try {
++            result = this->run(params);
++        } catch (const std::exception & e) {
++            result.success = false;
++            result.error = std::string("Exception: ") + e.what();
++        }
++        task_ptr->promise.set_value(std::move(result));
++        task_ptr->complete.store(true);
++    });
++
++    // Store task
++    {
++        std::lock_guard<std::mutex> lock(tasks_mutex_);
++        tasks_[task_id] = std::move(task);
++    }
++
++    return task_id;
++}
++
++bool subagent_runner::is_complete(const std::string & task_id) const {
++    std::lock_guard<std::mutex> lock(tasks_mutex_);
++
++    // Check completed results first
++    if (completed_results_.find(task_id) != completed_results_.end()) {
++        return true;
++    }
++
++    // Check active tasks
++    auto it = tasks_.find(task_id);
++    if (it == tasks_.end()) {
++        return false;  // Task doesn't exist
++    }
++
++    return it->second->complete.load();
++}
++
++subagent_result subagent_runner::get_result(const std::string & task_id) {
++    std::lock_guard<std::mutex> lock(tasks_mutex_);
++
++    // Check completed results first
++    auto completed_it = completed_results_.find(task_id);
++    if (completed_it != completed_results_.end()) {
++        return completed_it->second;
++    }
++
++    // Check active tasks
++    auto it = tasks_.find(task_id);
++    if (it == tasks_.end()) {
++        subagent_result empty;
++        empty.error = "Task not found: " + task_id;
++        return empty;
++    }
++
++    if (!it->second->complete.load()) {
++        subagent_result pending;
++        pending.error = "Task still running: " + task_id;
++        return pending;
++    }
++
++    // Get result and cleanup
++    subagent_result result;
++    try {
++        std::future<subagent_result> future = it->second->promise.get_future();
++        result = future.get();
++    } catch (const std::exception & e) {
++        result.success = false;
++        result.error = std::string("Failed to get result: ") + e.what();
++    }
++
++    // Join thread
++    if (it->second->thread.joinable()) {
++        it->second->thread.join();
++    }
++
++    // Store in completed results and remove from active
++    completed_results_[task_id] = result;
++    tasks_.erase(it);
++
++    return result;
++}
++
++void subagent_runner::cancel(const std::string & task_id) {
++    std::lock_guard<std::mutex> lock(tasks_mutex_);
++
++    auto it = tasks_.find(task_id);
++    if (it != tasks_.end()) {
++        it->second->cancelled.store(true);
++        // Note: Actual cancellation depends on the agent loop checking the interrupted flag
++        // which is shared with the parent. For true cancellation, we'd need a per-task flag.
++    }
++}
++
++std::vector<std::string> subagent_runner::get_active_tasks() const {
++    std::lock_guard<std::mutex> lock(tasks_mutex_);
++
++    std::vector<std::string> active;
++    for (const auto & [id, task] : tasks_) {
++        if (!task->complete.load()) {
++            active.push_back(id);
++        }
++    }
++    return active;
++}
++
++void subagent_runner::cleanup_completed() {
++    std::lock_guard<std::mutex> lock(tasks_mutex_);
++
++    for (auto it = tasks_.begin(); it != tasks_.end(); ) {
++        if (it->second->complete.load()) {
++            // Join thread if joinable
++            if (it->second->thread.joinable()) {
++                it->second->thread.join();
++            }
++            it = tasks_.erase(it);
++        } else {
++            ++it;
++        }
++    }
++}
+diff --git a/tools/agent/subagent/subagent-runner.h b/tools/agent/subagent/subagent-runner.h
+new file mode 100644
+index 000000000..b7b6a60db
+--- /dev/null
++++ b/tools/agent/subagent/subagent-runner.h
+@@ -0,0 +1,101 @@
++#pragma once
++
++#include "subagent-types.h"
++#include "../tool-registry.h"
++
++#include <atomic>
++#include <future>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++// Forward declarations
++struct server_context;
++struct agent_config;
++struct common_params;
++
++// Parameters for running a subagent
++struct subagent_params {
++    subagent_type type = subagent_type::GENERAL;
++    std::string prompt;
++    std::string description;  // Short description for display
++};
++
++// Result from a subagent run
++struct subagent_result {
++    bool success = false;
++    std::string output;
++    std::string error;
++    int iterations = 0;
++    std::vector<std::string> tool_calls_summary;  // List of tools called with timing
++};
++
++// Background task state
++struct subagent_task {
++    std::string id;
++    std::thread thread;
++    std::promise<subagent_result> promise;
++    std::atomic<bool> complete{false};
++    std::atomic<bool> cancelled{false};
++    subagent_params params;  // Store params for display
++
++    // Non-copyable, non-movable (atomics prevent move)
++    subagent_task() = default;
++    subagent_task(const subagent_task &) = delete;
++    subagent_task & operator=(const subagent_task &) = delete;
++    subagent_task(subagent_task &&) = delete;
++    subagent_task & operator=(subagent_task &&) = delete;
++};
++
++// Runs a subagent with restricted tool access
++// This uses the same server_context (model) but with filtered tools
++class subagent_runner {
++public:
++    subagent_runner(server_context & server_ctx,
++                    const agent_config & parent_config,
++                    const common_params & params,
++                    const tool_context & parent_tool_ctx);
++
++    // Run a subagent synchronously (blocking)
++    subagent_result run(const subagent_params & params);
++
++    // Run a subagent in the background (non-blocking)
++    // Returns a task ID that can be used to check status and get results
++    std::string start_background(const subagent_params & params);
++
++    // Check if a background task is complete
++    bool is_complete(const std::string & task_id) const;
++
++    // Get the result of a completed background task
++    // Returns empty result if task doesn't exist or isn't complete
++    subagent_result get_result(const std::string & task_id);
++
++    // Cancel a background task
++    void cancel(const std::string & task_id);
++
++    // Get all active task IDs
++    std::vector<std::string> get_active_tasks() const;
++
++    // Cleanup completed tasks (call periodically)
++    void cleanup_completed();
++
++private:
++    server_context & server_ctx_;
++    const agent_config & parent_config_;
++    const common_params & params_;
++    tool_context parent_tool_ctx_;
++
++    // Background task management
++    mutable std::mutex tasks_mutex_;
++    std::map<std::string, std::unique_ptr<subagent_task>> tasks_;
++    std::map<std::string, subagent_result> completed_results_;  // Store results after thread joins
++
++    // Build a system prompt for the subagent type
++    std::string build_system_prompt(subagent_type type) const;
++
++    // Generate unique task ID
++    static std::string generate_task_id();
++};
+diff --git a/tools/agent/subagent/subagent-types.cpp b/tools/agent/subagent/subagent-types.cpp
+new file mode 100644
+index 000000000..1ff07d114
+--- /dev/null
++++ b/tools/agent/subagent/subagent-types.cpp
+@@ -0,0 +1,90 @@
++#include "subagent-types.h"
++
++#include <map>
++#include <stdexcept>
++
++// ANSI color codes
++#define ANSI_CYAN    "\x1b[36m"
++#define ANSI_MAGENTA "\x1b[35m"
++#define ANSI_YELLOW  "\x1b[33m"
++#define ANSI_GREEN   "\x1b[32m"
++
++static const std::map<subagent_type, subagent_type_config> SUBAGENT_CONFIGS = {
++    {subagent_type::EXPLORE, {
++        "explore",
++        "Read-only exploration of codebase",
++        "\xE2\x9A\xA1",  // Lightning bolt (U+26A1)
++        ANSI_CYAN,
++        {"read", "glob", "bash"},
++        // Allowed bash command prefixes for read-only exploration
++        {"ls", "cat ", "head ", "tail ", "grep ", "find ", "file ", "wc ",
++         "git status", "git log", "git diff", "git branch", "git show",
++         "tree", "which ", "type ", "pwd"},
++        false,  // can_write_files
++        20      // max_iterations
++    }},
++    {subagent_type::PLAN, {
++        "plan",
++        "Architecture and design planning",
++        "\xF0\x9F\x93\x90",  // Notebook (U+1F4D0)
++        ANSI_MAGENTA,
++        {"read", "glob"},
++        {},     // No bash allowed
++        false,  // can_write_files
++        15      // max_iterations
++    }},
++    {subagent_type::GENERAL, {
++        "general",
++        "General-purpose task execution",
++        "\xF0\x9F\x94\xA7",  // Wrench (U+1F527)
++        ANSI_YELLOW,
++        {"read", "write", "edit", "glob", "bash"},  // All except task
++        {},     // No bash restrictions
++        true,   // can_write_files
++        30      // max_iterations
++    }},
++    {subagent_type::BASH, {
++        "bash",
++        "Shell command execution",
++        "\xF0\x9F\x96\xA5",  // Desktop computer (U+1F5A5)
++        ANSI_GREEN,
++        {"bash"},
++        {},     // No bash restrictions
++        false,  // can_write_files (through bash, not tools)
++        10      // max_iterations
++    }},
++};
++
++const subagent_type_config & get_subagent_config(subagent_type type) {
++    auto it = SUBAGENT_CONFIGS.find(type);
++    if (it == SUBAGENT_CONFIGS.end()) {
++        throw std::invalid_argument("Unknown subagent type");
++    }
++    return it->second;
++}
++
++subagent_type parse_subagent_type(const std::string & str) {
++    if (str == "explore") {
++        return subagent_type::EXPLORE;
++    }
++    if (str == "plan") {
++        return subagent_type::PLAN;
++    }
++    if (str == "general") {
++        return subagent_type::GENERAL;
++    }
++    if (str == "bash") {
++        return subagent_type::BASH;
++    }
++    throw std::invalid_argument("Unknown subagent type: " + str);
++}
++
++const char * subagent_type_name(subagent_type type) {
++    switch (type) {
++        case subagent_type::EXPLORE: return "explore";
++        case subagent_type::PLAN:    return "plan";
++        case subagent_type::GENERAL: return "general";
++        case subagent_type::BASH:    return "bash";
++    }
++    return "unknown";
++}
+diff --git a/tools/agent/subagent/subagent-types.h b/tools/agent/subagent/subagent-types.h
+new file mode 100644
+index 000000000..21fe4cc23
+--- /dev/null
++++ b/tools/agent/subagent/subagent-types.h
+@@ -0,0 +1,34 @@
++#pragma once
++
++#include <set>
++#include <string>
++#include <vector>
++
++// Subagent type definitions
++enum class subagent_type {
++    EXPLORE,   // Read-only: read, glob, bash (read-only cmds)
++    PLAN,      // Architecture planning: read, glob
++    GENERAL,   // Multi-step tasks: all tools except task
++    BASH,      // Command execution: bash only
++};
++
++// Configuration for a subagent type
++struct subagent_type_config {
++    std::string name;
++    std::string description;
++    std::string icon;                      // Unicode icon for display
++    std::string color_code;                // ANSI color code
++    std::set<std::string> allowed_tools;   // Tool whitelist
++    std::vector<std::string> bash_patterns; // For EXPLORE: allowed bash command prefixes
++    bool can_write_files;
++    int max_iterations;
++};
++
++// Get configuration for a subagent type
++const subagent_type_config & get_subagent_config(subagent_type type);
++
++// Parse subagent type from string (throws on unknown type)
++subagent_type parse_subagent_type(const std::string & str);
++
++// Get string name for subagent type
++const char * subagent_type_name(subagent_type type);
+diff --git a/tools/agent/tool-registry.cpp b/tools/agent/tool-registry.cpp
+index 030a49029..660ed3da9 100644
+--- a/tools/agent/tool-registry.cpp
++++ b/tools/agent/tool-registry.cpp
+@@ -33,6 +33,16 @@ std::vector<common_chat_tool> tool_registry::to_chat_tools() const {
+     return result;
+ }
+ 
++std::vector<common_chat_tool> tool_registry::to_chat_tools_filtered(const std::set<std::string> & allowed_tools) const {
++    std::vector<common_chat_tool> result;
++    for (const auto & [name, tool] : tools_) {
++        if (allowed_tools.count(name)) {
++            result.push_back(tool.to_chat_tool());
++        }
++    }
++    return result;
++}
++
+ tool_result tool_registry::execute(const std::string & name, const json & args, const tool_context & ctx) const {
+     const tool_def * tool = get_tool(name);
+     if (!tool) {
+@@ -45,3 +55,31 @@ tool_result tool_registry::execute(const std::string & name, const json & args,
+         return {false, "", std::string("Tool execution error: ") + e.what()};
+     }
+ }
++
++tool_result tool_registry::execute_filtered(const std::string & name,
++                                             const json & args,
++                                             const tool_context & ctx,
++                                             const std::vector<std::string> & bash_patterns) const {
++    // For read-only subagents, filter bash commands
++    if (name == "bash" && !bash_patterns.empty()) {
++        std::string cmd = args.value("command", "");
++
++        bool allowed = false;
++        for (const auto & pattern : bash_patterns) {
++            // Check if command starts with pattern or contains it after a space/pipe/etc
++            if (cmd.find(pattern) == 0 ||
++                cmd.find(" " + pattern) != std::string::npos ||
++                cmd.find("|" + pattern) != std::string::npos ||
++                cmd.find("&" + pattern) != std::string::npos) {
++                allowed = true;
++                break;
++            }
++        }
++
++        if (!allowed) {
++            return {false, "", "Command not allowed in read-only mode: " + cmd};
++        }
++    }
++
++    return execute(name, args, ctx);
++}
+diff --git a/tools/agent/tool-registry.h b/tools/agent/tool-registry.h
+index 7130b9dd8..3f2b5a520 100644
+--- a/tools/agent/tool-registry.h
++++ b/tools/agent/tool-registry.h
+@@ -6,6 +6,7 @@
+ 
+ #include <functional>
+ #include <map>
++#include <set>
+ #include <string>
+ #include <vector>
+ 
+@@ -16,6 +17,12 @@ struct tool_context {
+     std::string working_dir;
+     std::atomic<bool> * is_interrupted = nullptr;
+     int timeout_ms = 120000;
++
++    // Subagent support: pointers to parent agent's context
++    void * server_ctx_ptr = nullptr;       // Pointer to server_context
++    void * agent_config_ptr = nullptr;     // Pointer to agent_config
++    void * common_params_ptr = nullptr;    // Pointer to common_params (for model inference params)
++    int subagent_depth = 0;                // Current nesting depth (0 = main agent)
+ };
+ 
+ // Result returned from tool execution
+@@ -56,9 +63,18 @@ public:
+     // Convert all tools to common_chat_tool format
+     std::vector<common_chat_tool> to_chat_tools() const;
+ 
++    // Convert filtered subset of tools to common_chat_tool format
++    std::vector<common_chat_tool> to_chat_tools_filtered(const std::set<std::string> & allowed_tools) const;
++
+     // Execute a tool by name
+     tool_result execute(const std::string & name, const json & args, const tool_context & ctx) const;
+ 
++    // Execute with bash command filtering (for read-only subagents)
++    tool_result execute_filtered(const std::string & name,
++                                  const json & args,
++                                  const tool_context & ctx,
++                                  const std::vector<std::string> & bash_patterns) const;
++
+ private:
+     tool_registry() = default;
+     std::map<std::string, tool_def> tools_;
+diff --git a/tools/agent/tools/tool-task.cpp b/tools/agent/tools/tool-task.cpp
+new file mode 100644
+index 000000000..922f3575c
+--- /dev/null
++++ b/tools/agent/tools/tool-task.cpp
+@@ -0,0 +1,213 @@
++#include "../tool-registry.h"
++#include "../subagent/subagent-types.h"
++#include "../subagent/subagent-display.h"
++#include "../subagent/subagent-runner.h"
++#include "../agent-loop.h"
++
++#include <map>
++#include <memory>
++#include <mutex>
++#include <sstream>
++
++// Global runner storage for background tasks (shared across tool calls)
++// This is needed because the runner must persist across multiple tool invocations
++static std::mutex g_runner_mutex;
++static std::map<std::string, std::unique_ptr<subagent_runner>> g_runners;
++static std::map<std::string, std::string> g_task_to_runner;  // Maps task_id to runner_key
++
++// Generate a key for identifying a runner instance
++static std::string get_runner_key(const tool_context & ctx) {
++    // Use server context pointer as unique identifier
++    std::ostringstream key;
++    key << "runner_" << ctx.server_ctx_ptr;
++    return key.str();
++}
++
++// Get or create a runner for this context
++static subagent_runner & get_runner(const tool_context & ctx) {
++    std::lock_guard<std::mutex> lock(g_runner_mutex);
++
++    std::string key = get_runner_key(ctx);
++    auto it = g_runners.find(key);
++    if (it == g_runners.end()) {
++        auto * server_ctx = static_cast<server_context *>(ctx.server_ctx_ptr);
++        auto * agent_config = static_cast<struct agent_config *>(ctx.agent_config_ptr);
++        auto * common_params_ptr = static_cast<common_params *>(ctx.common_params_ptr);
++
++        auto runner = std::make_unique<subagent_runner>(*server_ctx, *agent_config, *common_params_ptr, ctx);
++        g_runners[key] = std::move(runner);
++    }
++    return *g_runners[key];
++}
++
++static tool_result task_execute(const json & args, const tool_context & ctx) {
++    // Check depth limit
++    auto & display = subagent_display::instance();
++    if (!display.can_spawn()) {
++        return {false, "",
++            "Cannot spawn subagent: maximum nesting depth reached (depth=" +
++            std::to_string(ctx.subagent_depth) + ", max=" +
++            std::to_string(display.max_depth()) + ")"};
++    }
++
++    // Parse parameters
++    std::string type_str = args.value("subagent_type", "general");
++    std::string prompt = args.value("prompt", "");
++    std::string description = args.value("description", "");
++    bool run_in_background = args.value("run_in_background", false);
++    std::string resume_id = args.value("resume", "");
++
++    // Check if we have the required context pointers
++    if (!ctx.server_ctx_ptr || !ctx.agent_config_ptr || !ctx.common_params_ptr) {
++        return {false, "", "Internal error: subagent context not initialized"};
++    }
++
++    // Handle resume mode
++    if (!resume_id.empty()) {
++        auto & runner = get_runner(ctx);
++
++        if (runner.is_complete(resume_id)) {
++            subagent_result result = runner.get_result(resume_id);
++
++            // Format output
++            std::ostringstream output;
++            output << "Background task " << resume_id << " completed";
++            output << (result.success ? " successfully" : " with errors");
++            output << " in " << result.iterations << " iteration(s)\n";
++
++            if (!result.tool_calls_summary.empty()) {
++                output << "\nTools called:\n";
++                for (const auto & tc : result.tool_calls_summary) {
++                    output << "  - " << tc << "\n";
++                }
++            }
++
++            if (!result.output.empty()) {
++                output << "\nResult:\n" << result.output;
++            }
++
++            return {result.success, output.str(), result.error};
++        } else {
++            // Task still running or doesn't exist
++            auto active_tasks = runner.get_active_tasks();
++            bool task_exists = false;
++            for (const auto & task : active_tasks) {
++                if (task == resume_id) {
++                    task_exists = true;
++                    break;
++                }
++            }
++
++            if (task_exists) {
++                return {true, "Task " + resume_id + " is still running. Call task with resume=\"" + resume_id + "\" again later to get results.", ""};
++            } else {
++                return {false, "", "Task not found: " + resume_id + ". It may have already completed or never existed."};
++            }
++        }
++    }
++
++    // For new tasks, prompt is required
++    if (prompt.empty()) {
++        return {false, "", "The 'prompt' parameter is required for new tasks"};
++    }
++
++    // Parse subagent type
++    subagent_type type;
++    try {
++        type = parse_subagent_type(type_str);
++    } catch (const std::exception & e) {
++        return {false, "", std::string("Invalid subagent_type: ") + e.what() +
++            ". Valid types: explore, plan, general, bash"};
++    }
++
++    // Prepare subagent params
++    subagent_params task_params;
++    task_params.type = type;
++    task_params.prompt = prompt;
++    task_params.description = description.empty() ? type_str + "-task" : description;
++
++    auto & runner = get_runner(ctx);
++
++    if (run_in_background) {
++        // Start background task
++        std::string task_id = runner.start_background(task_params);
++
++        std::ostringstream output;
++        output << "Started background task: " << task_id << "\n";
++        output << "Type: " << subagent_type_name(type) << "\n";
++        output << "Description: " << task_params.description << "\n\n";
++        output << "To check status or get results, call task with resume=\"" << task_id << "\"";
++
++        return {true, output.str(), ""};
++    } else {
++        // Run synchronously
++        subagent_result result = runner.run(task_params);
++
++        // Format output
++        std::ostringstream output;
++        output << "Subagent (" << subagent_type_name(type) << ") ";
++        output << (result.success ? "completed" : "failed");
++        output << " in " << result.iterations << " iteration(s)\n";
++
++        if (!result.tool_calls_summary.empty()) {
++            output << "\nTools called:\n";
++            for (const auto & tc : result.tool_calls_summary) {
++                output << "  - " << tc << "\n";
++            }
++        }
++
++        if (!result.output.empty()) {
++            output << "\nResult:\n" << result.output;
++        }
++
++        return {result.success, output.str(), result.error};
++    }
++}
++
++static tool_def task_tool = {
++    "task",
++    "Spawn a subagent to handle a complex task autonomously. Use for parallel exploration, "
++    "planning, or delegating multi-step operations. The subagent runs with restricted tools "
++    "based on its type and returns results when complete.\n\n"
++    "Types:\n"
++    "- explore: Read-only codebase exploration (glob, read, limited bash)\n"
++    "- plan: Architecture and design planning (glob, read)\n"
++    "- general: Multi-step task execution (all tools except task)\n"
++    "- bash: Shell command execution only\n\n"
++    "Background mode:\n"
++    "- Set run_in_background=true to start the task without waiting\n"
++    "- Returns a task_id that can be used with the resume parameter\n"
++    "- Call again with resume=\"task_id\" to check status or get results",
++    R"json({
++        "type": "object",
++        "properties": {
++            "subagent_type": {
++                "type": "string",
++                "enum": ["explore", "plan", "general", "bash"],
++                "description": "Type of subagent to spawn. Each type has different tool access.",
++                "default": "general"
++            },
++            "prompt": {
++                "type": "string",
++                "description": "The task description for the subagent to execute. Required for new tasks."
++            },
++            "description": {
++                "type": "string",
++                "description": "Short description shown in output (3-5 words)"
++            },
++            "run_in_background": {
++                "type": "boolean",
++                "description": "If true, start the task in background and return immediately with a task_id",
++                "default": false
++            },
++            "resume": {
++                "type": "string",
++                "description": "Task ID to resume/check status. When provided, other parameters are ignored."
++            }
++        },
++        "required": []
++    })json",
++    task_execute
++};
++
++REGISTER_TOOL(task, task_tool);
+-- 
+2.56.1
+

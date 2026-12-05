@@ -35,6 +35,17 @@ std::string ansi_to_utf8(const std::string & raw);
 // (raw returned as-is if conversion produced invalid UTF-8).
 std::string decode_console_output(const std::string & raw);
 
+// Universal safety net for tool output / external data (any platform, any
+// source). Valid UTF-8 (incl. pure ASCII) passes through byte-identical.
+// Otherwise the high bytes are scored against the CP866 and CP1251 tables: if
+// one table maps >=95% of them to plausible Russian text (core Cyrillic +
+// common RU punctuation), that conversion is used (tie -> CP866, the console
+// OEM default). If neither fits (binary noise, truncated UTF-8, other
+// codepages), invalid bytes are replaced with U+FFFD. The result is always
+// valid UTF-8, so a strict JSON dump() over tool payloads can never throw
+// type_error.316. Idempotent.
+std::string utf8_ensure(const std::string & raw);
+
 struct text_decode_result {
     std::string text;     // decoded UTF-8 text
     const char *encoding; // utf-8 | utf-8-bom | utf-16le | utf-16be | cp1251 | utf-32 | binary

@@ -450,7 +450,9 @@ inference_result http_inference_backend::complete(
         auto res = cli.Post(
             chat_completions_path(),
             make_headers(config_),
-            body.dump(),
+            // replace: defensive floor - tool payloads are UTF-8-normalized by
+            // now, but a stray invalid byte must degrade, not kill the turn.
+            body.dump(-1, ' ', false, json::error_handler_t::replace),
             "application/json",
             receiver);
 
