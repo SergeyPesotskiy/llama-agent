@@ -1,5 +1,4 @@
 #include "agent-loop.h"
-#include "utf8-sanitize.h"
 
 #include <filesystem>
 #include <functional>
@@ -20,18 +19,12 @@ tool_result agent_loop::execute_tool_call_async(
         return {false, "", "Unknown tool: " + call.name};
     }
 
-    // Parse arguments (retry after UTF-8 sanitize: the model may echo legacy
-    // encoding bytes it saw in tool output into the argument string)
+    // Parse arguments
     json args;
     try {
         args = json::parse(call.arguments);
     } catch (const json::parse_error & e) {
-        auto san = utf8_sanitize(call.arguments);
-        try {
-            args = json::parse(san.text);
-        } catch (const json::parse_error & e2) {
-            return {false, "", std::string("Invalid JSON arguments: ") + e2.what()};
-        }
+        return {false, "", std::string("Invalid JSON arguments: ") + e.what()};
     }
 
     // Determine permission type

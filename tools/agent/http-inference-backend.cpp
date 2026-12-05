@@ -3,7 +3,6 @@
 #include "agent-tool-parser.h"
 #include "http.h"
 #include "log.h"
-#include "utf8-sanitize.h"
 
 #if defined(_WIN32)
 // windows.h (pulled in by http.h) defines ERROR, which clashes with inference_event_type::ERROR
@@ -286,19 +285,9 @@ void http_inference_backend::process_sse_payload(
     try {
         chunk = json::parse(payload);
     } catch (const std::exception & e) {
-        // The model may echo legacy-encoding bytes (e.g. cp1251) it saw in tool
-        // output; strict UTF-8 validation fails on them. Sanitize and retry.
-        auto san = utf8_sanitize(payload);
-        if (san.reencoded) {
-            LOG_DBG("SSE payload had invalid UTF-8, re-encoded from %s\n", san.encoding.c_str());
-        }
-        try {
-            chunk = json::parse(san.text);
-        } catch (...) {
-            result.error = e.what();
-            emit({inference_event_type::ERROR, {}, {}, result.error, {}});
-            return;
-        }
+        result.error = e.what();
+        emit({inference_event_type::ERROR, {}, {}, result.error, {}});
+        return;
     }
 
     if (chunk.is_array()) {

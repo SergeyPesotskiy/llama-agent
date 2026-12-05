@@ -1,6 +1,5 @@
 #include "agent-loop.h"
 #include "agent-loop-internal.h"
-#include "utf8-sanitize.h"
 
 #include <chrono>
 #include <sstream>
@@ -339,43 +338,24 @@ void agent_loop::add_tool_result_message(const std::string & tool_name,
     msg["tool_call_id"] = call_id;
     msg["name"] = tool_name;
 
-    // Tool output may contain legacy-encoding bytes (e.g. cp1251 files) that
-    // break strict JSON parsing downstream; re-encode them to valid UTF-8 and
-    // annotate the conversion so the model knows the text was transformed.
-    if (result.success && !result.content.empty()) {
-        // Structured content array (e.g. text + image blocks): sanitize text parts
-        json c = result.content;
-        if (c.is_array()) {
-            for (auto & block : c) {
-                if (block.is_object() && block.contains("text") && block["text"].is_string()) {
-                    auto san = utf8_sanitize(block["text"].get<std::string>());
-                    block["text"] = std::move(san.text);
-                }
-            }
+    if (result.success) {
+        if (!result.content.empty()) {
+            msg["content"] = result.content;  // structured content array (e.g. text + image)
+        } else {
+            msg["content"] = result.output;
         }
-        msg["content"] = std::move(c);
     } else {
-        std::string content;
-        if (result.success) {
-            content = result.output;
-        } else if (!result.output.empty() && !result.error.empty()) {
-            // Include output if available (e.g., bash stderr), plus error message if set
-            content = result.output + "\nError: " + result.error;
+        // Include output if available (e.g., bash stderr), plus error message if set
+        if (!result.output.empty() && !result.error.empty()) {
+            msg["content"] = result.output + "
+Error: " + result.error;
         } else if (!result.output.empty()) {
-            content = result.output;
+            msg["content"] = result.output;
         } else if (!result.error.empty()) {
-            content = "Error: " + result.error;
+            msg["content"] = "Error: " + result.error;
         } else {
-            content = "Error: Tool failed with no output";
+            msg["content"] = "Error: Tool failed with no output";
         }
-
-        auto san = utf8_sanitize(content);
-        if (san.reencoded) {
-            content = san.text + "\n[re-encoded: " + san.encoding + " -> utf-8]";
-        } else {
-            content = std::move(san.text);
-        }
-        msg["content"] = std::move(content);
     }
 
     messages_.push_back(msg);
