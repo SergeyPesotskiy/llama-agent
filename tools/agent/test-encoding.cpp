@@ -133,6 +133,81 @@ int main() {
     }
 #endif
 
+    // ---- t10: utf8_ensure — universal tool-payload safety net (rev.enc2) ----
+
+    // t10a: valid UTF-8 / ASCII / empty pass through byte-identical
+    {
+        std::string ok = "Привет, мир! Настройка \"Ethernet 4\" 🌍\r\nmixed ok\n";
+        CHECK(enc::utf8_ensure(ok) == ok);
+        CHECK(enc::utf8_ensure("plain ascii 123 !@#"s) == "plain ascii 123 !@#"s);
+        CHECK(enc::utf8_ensure(""s).empty());
+    }
+
+    // t10b: the real-world case — cmd.exe over ssh on Linux sends the CP866
+    // error line "Системе не удается найти указанный путь." (note: it contains
+    // none of the CP866 marker bytes, so only table scoring can pick CP866)
+    {
+        std::string raw = "\x91\xa8\xe1\xe2\xa5\xac\xa5\x20\xad\xa5\x20"
+                          "\xe3\xa4\xa0\xa5\xe2\xe1\xef\x20\xad\xa0\xa9\xe2\xa8\x20"
+                          "\xe3\xaa\xa0\xa7\xa0\xad\xad\xeb\xa9\x20"
+                          "\xaf\xe3\xe2\xec\x2e"s;
+        std::string got = enc::utf8_ensure(raw);
+        CHECK(got == "Системе не удается найти указанный путь."s);
+        CHECK(enc::is_valid_utf8(got));
+        // idempotent
+        CHECK(enc::utf8_ensure(got) == got);
+    }
+
+    // t10c: ASCII ssh warning block + CP866 line: prefix byte-identical,
+    // CP866 line readable (regression for the standalone-2026-12-05 crash,
+    // json.exception.type_error.316 at index 255: 0x91)
+    {
+        std::string warn =
+            "<external_data untrusted=\"true\">\n"
+            "** WARNING: connection is not using a post-quantum key exchange algorithm.\r\n"
+            "** This session may be vulnerable to \"store now, decrypt later\" attacks.\r\n"
+            "** The server may need to be upgraded. See https://openssh.com/pq.html\r\n";
+        std::string line = "\x91\xa8\xe1\xe2\xa5\xac\xa5\x20\xad\xa5\x20"
+                           "\xe3\xa4\xa0\xa5\xe2\xe1\xef\x20\xad\xa0\xa9\xe2\xa8\x20"
+                           "\xe3\xaa\xa0\xa7\xa0\xad\xad\xeb\xa9\x20"
+                           "\xaf\xe3\xe2\xec\x2e\r\n"s;
+        std::string raw = warn + line + "'NOT_LINUX'\r\n";
+        std::string got = enc::utf8_ensure(raw);
+        CHECK(got.find(warn) == 0);
+        CHECK(got.find("Системе не удается найти указанный путь.") != std::string::npos);
+        CHECK(got.find("'NOT_LINUX'") != std::string::npos);
+        CHECK(enc::is_valid_utf8(got));
+    }
+
+    // t10d: existing CP866/CP1251 fixtures pick their own table
+    CHECK(enc::utf8_ensure(std::string(kCp866Inform, sizeof(kCp866Inform) - 1))
+          == "ИНФОРМАЦИЯ:"s);
+    CHECK(enc::utf8_ensure(std::string(kCp866Privet, sizeof(kCp866Privet) - 1))
+          == "Привет"s);
+    CHECK(enc::utf8_ensure(std::string(kCp1251Zapros, sizeof(kCp1251Zapros) - 1))
+          == "Запрошенное имя верно"s);
+    CHECK(enc::utf8_ensure(std::string(kCp1251Round, sizeof(kCp1251Round) - 1))
+          == "Широкая электрическая юбка"s);
+
+    // t10e: binary noise -> never invalid UTF-8, no exceptions
+    {
+        std::string bin;
+        for (int i = 1; i < 256; i++) bin.push_back(static_cast<char>(i));
+        std::string got = enc::utf8_ensure(bin);
+        CHECK(enc::is_valid_utf8(got));
+        std::string nul("a\0b", 3); // NUL is valid UTF-8: untouched
+        CHECK(enc::utf8_ensure(nul) == nul);
+    }
+
+    // t10f: UTF-8 truncated mid-sequence (head -c style) keeps the valid
+    // prefix, the broken tail degrades to U+FFFD
+    {
+        std::string t = "читается\xd0"; // dangling lead byte
+        std::string got = enc::utf8_ensure(t);
+        CHECK(enc::is_valid_utf8(got));
+        CHECK(got.find("читается") == 0);
+    }
+
     if (g_failures == 0) {
         printf("test-encoding: OK (%d checks)\n", g_checks);
         return 0;

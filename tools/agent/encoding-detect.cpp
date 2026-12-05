@@ -60,6 +60,57 @@ void normalize_crlf(std::string & t) {
     t.resize(w);
 }
 
+// Codepoints that mark "plausible Russian text" when a high byte is decoded
+// through a candidate table: core Cyrillic letters (plus ё and the common
+// Ukrainian/Belarusian letters), « », dashes, ellipsis, № and NBSP. Box
+// drawing, Greek, symbols and the rare Cyrillic letters that only appear in
+// one of the tables when it is applied to the OTHER codepage's bytes all
+// score as noise - that is exactly what separates CP866 from CP1251 input.
+bool plausible_ru_cp(uint32_t cp) {
+    if (cp >= 0x410 && cp <= 0x42F) return true;   // А-Я
+    if (cp >= 0x430 && cp <= 0x44F) return true;   // а-я
+    if (cp == 0x401 || cp == 0x451) return true;   // Ё ё
+    if (cp == 0x404 || cp == 0x454) return true;   // Є є
+    if (cp == 0x456 || cp == 0x457) return true;   // і ї
+    if (cp == 0x491 || cp == 0x492) return true;   // ґ Ґ
+    if (cp == 0x00AB || cp == 0x00BB) return true; // « »
+    if (cp >= 0x2010 && cp <= 0x2015) return true; // dashes
+    if (cp == 0x2026) return true;                 // …
+    if (cp == 0x2116) return true;                 // №
+    if (cp == 0x00A0) return true;                 // NBSP
+    return false;
+}
+
+// Length of the valid UTF-8 sequence starting at p[i], or 0 when the bytes
+// there are not valid UTF-8 (same strictness as is_valid_utf8).
+size_t utf8_seq_len(const unsigned char * p, size_t n, size_t i) {
+    unsigned char b = p[i];
+    if (b < 0x80) return 1;
+    size_t len;
+    unsigned char lo2 = 0x80, hi2 = 0xBF;
+    if (b >= 0xC2 && b <= 0xDF) {
+        len = 2;
+    } else if (b >= 0xE0 && b <= 0xEF) {
+        len = 3;
+        if (b == 0xE0) lo2 = 0xA0;
+        if (b == 0xED) hi2 = 0x9F;
+    } else if (b >= 0xF0 && b <= 0xF4) {
+        len = 4;
+        if (b == 0xF0) lo2 = 0x90;
+        if (b == 0xF4) hi2 = 0x8F;
+    } else {
+        return 0;
+    }
+    if (i + len > n) return 0;
+    for (size_t j = 1; j < len; j++) {
+        unsigned char c = p[i + j];
+        unsigned char lo = (j == 1) ? lo2 : 0x80;
+        unsigned char hi = (j == 1) ? hi2 : 0xBF;
+        if (c < lo || c > hi) return 0;
+    }
+    return len;
+}
+
 } // namespace
 
 bool is_valid_utf8(const std::string & s) {
@@ -182,6 +233,44 @@ std::string decode_console_output(const std::string & raw) {
     std::string conv = cp866_to_utf8(raw);
 #endif
     return is_valid_utf8(conv) ? conv : raw;
+}
+
+std::string utf8_ensure(const std::string & raw) {
+    if (raw.empty() || is_valid_utf8(raw)) return raw;
+
+    size_t high = 0, ok866 = 0, ok1251 = 0;
+    for (size_t i = 0; i < raw.size(); i++) {
+        unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (c < 0x80) continue;
+        high++;
+        if (plausible_ru_cp(CP866_MAP[c - 0x80])) ok866++;
+        if (plausible_ru_cp(CP1251_MAP[c - 0x80])) ok1251++;
+    }
+    if (high > 0) {
+        const double s866  = static_cast<double>(ok866)  / static_cast<double>(high);
+        const double s1251 = static_cast<double>(ok1251) / static_cast<double>(high);
+        if (s866 >= 0.95 && s866 >= s1251) return cp866_to_utf8(raw);
+        if (s1251 >= 0.95) return cp1251_to_utf8(raw);
+    }
+
+    // Last resort: keep valid UTF-8 runs intact, replace invalid bytes with
+    // U+FFFD (same semantics as nlohmann's error_handler_t::replace).
+    std::string out;
+    out.reserve(raw.size() + 16);
+    const unsigned char * p = reinterpret_cast<const unsigned char *>(raw.data());
+    const size_t n = raw.size();
+    size_t i = 0;
+    while (i < n) {
+        size_t len = utf8_seq_len(p, n, i);
+        if (len == 0) {
+            out.append("\xEF\xBF\xBD", 3); // U+FFFD
+            i++;
+        } else {
+            out.append(raw, i, len);
+            i += len;
+        }
+    }
+    return out;
 }
 
 text_decode_result decode_text_bytes(const std::string & raw) {
