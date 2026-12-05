@@ -1,0 +1,123 @@
+{
+  "id": "encoding-mojibake-fix",
+  "version": "1.0",
+  "date": "2026-11-04",
+  "target": "llama-agent (C++, cross-mingw build)",
+  "problem": {
+    "summary": "Agent reads child process stdout as raw bytes and passes them to LLM without codepage conversion. On Russian Windows (locale ru-RU), cmd.exe outputs CP866; PowerShell outputs UTF-8. Agent treats all as UTF-8, producing mojibake.",
+    "root_cause": "No OEM/ANSI-to-UTF-8 conversion in the bash tool's pipe-reading code path.",
+    "affected_code": "The function that calls CreateProcess + ReadFile(pipe) and returns stdout string to the LLM context."
+  },
+  "mojibake_types": [
+    {
+      "type": "CP866_read_as_UTF8",
+      "source": "cmd.exe built-in commands (dir, fsutil, net use, etc.)",
+      "mechanism": "cmd.exe writes CP866 bytes to pipe; agent reads raw bytes; UTF-8 decoder produces U+FFFD or garbage.",
+      "examples": [
+        {
+          "command": "fsutil fsinfo drives",
+          "expected": "Диски: C:\\",
+          "actual": "\ufffd\ufffd\u1ea8: C:\\",
+          "file": "drives.txt"
+        },
+        {
+          "command": "net use",
+          "expected": "Сетевые подключения не используются.\r\n\r\nКоманда выполнена успешно.",
+          "actual": "\ufffd\ufffd\ufffd\ufffd\ufffd \ufffd\ufffd\ufffd\ufffd\ufffd\u0435\ufffd\ufffd \ufffd\ufffd\ufffd\ufffd\ufffd \ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd.\n\n\ufffd \ufffd\ufffd\ufffd\u1ea8\ufffd \ufffd\ufffd\ufffd \ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\u2ae2\ufffd.",
+          "file": "drives3.txt"
+        }
+      ]
+    },
+    {
+      "type": "UTF8_read_as_CP866",
+      "source": "PowerShell (netsh, Get-NetAdapter, etc.) when agent uses chcp 65001 or PowerShell defaults to UTF-8 output",
+      "mechanism": "PowerShell writes UTF-8 bytes; agent (or intermediate layer) interprets them as CP866.",
+      "examples": [
+        {
+          "command": "netsh interface ipv6 show dnsservers",
+          "expected": "Настройка интерфейса \"Ethernet 4\"",
+          "actual": "\u2550\u042d\u2550\u0430\u2524\u0421\u2550\u0422\u2550\u0420\u2550\u043e\u2550\u0439\u2550\u043a\u2550\u0430 \u2550\u0438\u2550\u043d\u2550\u0442\u2550\u0435\u2550\u0440\u2550\u0444\u2550\u0435\u2550\u0439\u2550\u0441\u2550\u0430",
+          "file": "audit2/net3.txt line 145"
+        },
+        {
+          "command": "netsh interface ipv6 show interface",
+          "expected": "Инд     Мет         MTU          Состояние               Имя",
+          "actual": "\u2550\u0428\u2550\u251c\u2550\u2524     \u2550\u041c\u2550\u253d\u2550\u2524         MTU          \u2550\u0421\u2550\u2564\u2550\u0421\u2550\u0422\u2550\u043e\u2550\u044f\u2550\u043d\u2550\u0438\u2550\u0435               \u2550\u0428\u2550\u043c\u2550\u044f",
+          "file": "audit2/net3.txt line 121"
+        }
+      ]
+    },
+    {
+      "type": "UTF8_double_encoded_via_CP1251",
+      "source": "Rust/Java apps writing UTF-8 to log files; agent reads file as CP1251 then re-encodes to UTF-8",
+      "mechanism": "UTF-8 bytes of Cyrillic (0xD0-0xBF range) are each mapped to CP1251 characters, then those chars are encoded as UTF-8 (2 bytes each).",
+      "examples": [
+        {
+          "expected": "Запрошенное имя верно, но данные запрошенного типа не найдены.",
+          "actual": "\u0420\u2014\u0420\u00b0\u0420\u0457\u0420\u0451\u0420\u0456\u0421\u20ac\u0421\u00b5\u0420\u0456\u0420\u0456\u0420\u0456\u0420\u0456\u0420\u0456 \u0420\u0456\u0421\u201a\u042f \u0420\u0456\u0421\u00b5\u0420\u0403\u0420\u0406\u0421\u2020\u0420\u0456\u0421\u2026\u0420\u0456\u0420\u0456\u0420\u0456\u0420\u0456\u0421\u2026\u0420\u0456\u0421\u201a\u042f \u0420\u0404\u0420\u00b5\u0420\u0406\u0421\u2020\u0420\u0456\u0421\u2026\u0420\u0456\u0420\u0456\u0420\u0456\u0420\u0456\u0421\u2026\u0420\u0456\u0421\u201a\u042f \u0420\u0404\u0420\u0456\u0421\u201a\u042f \u0420\u0456\u0421\u201a\u042f \u0420\u0404\u0420\u0456\u0421\u201a\u042f \u0420\u0456\u0421\u201a\u042f \u0420\u0456\u0421\u201a\u042f \u0420\u0456\u0421\u201a\u042f \u0420\u0456\u0421\u201a\u042f \u0420\u0456\u0421\u201a\u042f \u0420\u0456\u0421\u201a\u042f \u0420\u0456\u0421\u201a\u042f \u0420\u0456\u0421\u201a\u042f \u0420\u0456\u0421\u201a\u042f \u0420\u0456\u2014\u0420\u00b0\u0420\u0457\u0420\u0451\u0420\u0456\u0421\u20ac\u0421\u00b5\u0420\u0456\u0420\u0456\u0420\u0456\u0420\u0456\u0420\u0456.",
+          "file": "audit2/net1.txt line 41 (sclauncher.log)"
+        }
+      ]
+    }
+  ],
+  "recommendations": [
+    {
+      "id": "R1",
+      "priority": "critical",
+      "title": "Convert cmd.exe pipe output from CP_OEMCP to UTF-8",
+      "location": "bash tool: after ReadFile(hReadPipe) returns raw bytes",
+      "code": "std::string oem_to_utf8(const std::string& raw) {\n    int wlen = MultiByteToWideChar(CP_OEMCP, 0, raw.c_str(), (int)raw.size(), nullptr, 0);\n    if (wlen <= 0) return raw; // already valid or empty\n    std::wstring wbuf(wlen, 0);\n    MultiByteToWideChar(CP_OEMCP, 0, raw.c_str(), (int)raw.size(), wbuf.data(), wlen);\n    int ulen = WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), wlen, nullptr, 0, nullptr, nullptr);\n    std::string ubuf(ulen, 0);\n    WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), wlen, ubuf.data(), ulen, nullptr, nullptr);\n    return ubuf;\n}",
+      "notes": "CP_OEMCP resolves to CP866 on ru-RU, CP437 on en-US, etc. This is the correct codepage for cmd.exe built-ins."
+    },
+    {
+      "id": "R2",
+      "priority": "critical",
+      "title": "Detect and handle PowerShell UTF-8 output",
+      "location": "same pipe-reading code",
+      "code": "// Heuristic: if first bytes are valid UTF-8 multi-byte sequences (0xC0-0xDF 0x80-0xBF or 0xE0-0xEF ...),\n// treat as UTF-8 (PowerShell default). Otherwise assume OEM.\nbool looks_like_utf8(const std::string& s) {\n    // Try strict UTF-8 decode; if succeeds and contains >0x7F, it's UTF-8.\n    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(), (int)s.size(), nullptr, 0);\n    return wlen > 0;\n}",
+      "notes": "PowerShell 5+ on modern Windows outputs UTF-8 by default. The agent should try UTF-8 first, fall back to OEM."
+    },
+    {
+      "id": "R3",
+      "priority": "high",
+      "title": "Fix file reading: detect BOM and encoding",
+      "location": "read tool: file content reading",
+      "code": "// 1. Check for UTF-8 BOM (EF BB BF) -> strip BOM, read as UTF-8\n// 2. Check for UTF-16 BOM (FF FE / FE FF) -> convert to UTF-8\n// 3. No BOM: try UTF-8 strict decode; if fails, try CP1251 (ANSI) or CP_OEMCP\n// 4. For log files from Rust/Java apps: always UTF-8 (no BOM)",
+      "notes": "The double-encoding issue (type 3) happens when agent reads UTF-8 log files assuming CP1251. Fix: try UTF-8 first for all files."
+    },
+    {
+      "id": "R4",
+      "priority": "medium",
+      "title": "Set child process console to UTF-8 via chcp",
+      "location": "CreateProcess command construction",
+      "code": "// Option A: wrap command\nstd::string wrapped = \"cmd /c chcp 65001 >nul 2>&1 & \" + original_cmd;\n// Option B: SetConsoleOutputCP(CP_UTF8) before CreateProcess (affects inherited console only)\n// Option C: use CREATE_NEW_CONSOLE + SetConsoleOutputCP in child (requires wrapper exe)",
+      "notes": "chcp 65001 is simplest but breaks some legacy tools. Prefer R1+R2 (post-conversion) over this."
+    },
+    {
+      "id": "R5",
+      "priority": "medium",
+      "title": "Add encoding detection utility with unit tests",
+      "location": "new file: src/encoding.cpp + test-encoding.cpp",
+      "code": "// Test cases:\n// 1. CP866 bytes of \"Привет\" -> must decode to UTF-8 \"Привет\"\n// 2. UTF-8 bytes of \"Настройка\" -> must NOT be re-encoded\n// 3. UTF-8 BOM file -> strip BOM, pass through\n// 4. CP1251 file (Windows-1251) -> detect and convert\n// 5. Pure ASCII -> pass through unchanged",
+      "notes": "Use wine unit tests (already in CI per README) to validate on Linux build machine."
+    },
+    {
+      "id": "R6",
+      "priority": "low",
+      "title": "Document in agent.bat / README",
+      "location": "agent.bat, README.md",
+      "code": "rem Workaround until fix: add chcp 65001 before launching agent\nchcp 65001 >nul\nllama-agent.exe ...",
+      "notes": "Temporary workaround for users until code fix is shipped."
+    }
+  ],
+  "decision_tree": "if (output_from_cmd_exe) {\n    if (looks_like_utf8(raw)) return raw;  // chcp 65001 was set\n    else return oem_to_utf8(raw);          // default OEM\n} else if (output_from_powershell) {\n    return raw;  // PowerShell already outputs UTF-8\n} else if (reading_file) {\n    if (has_bom) return strip_bom_and_decode();\n    if (looks_like_utf8(raw)) return raw;\n    return ansi_to_utf8(raw);  // CP1251 fallback\n}",
+  "affected_tools": ["bash", "read"],
+  "affected_commands": ["dir", "fsutil", "net use", "netsh", "ipconfig", "arp", "sc query", "wmic", "systeminfo", "tasklist", "any cmd.exe built-in with Russian locale output"],
+  "environment": {
+    "os": "Windows 10/11 x64",
+    "locale": "ru-RU",
+    "oem_cp": 866,
+    "ansi_cp": 1251,
+    "agent_build": "cross-mingw, static link, commit c11d528af"
+  }
+}
