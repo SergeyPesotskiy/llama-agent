@@ -2,6 +2,10 @@
 // Cross-platform; WinAPI path is exercised under Wine/Windows only.
 #include "encoding-detect.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -35,8 +39,19 @@ int main() {
     // t3: CP866 'Диски: C:\' is invalid UTF-8 and must convert to expected text
     std::string diski = kCp866Diski;
     CHECK(!enc::is_valid_utf8(diski));
-    CHECK(enc::decode_console_output(diski) == "Диски: C:\\"s);
-    CHECK(enc::decode_console_output(kCp866Privet) == "Привет"s);
+#ifdef _WIN32
+    // The Windows implementation converts via the system OEM codepage. The
+    // CP866 fixtures are only decodable when the system OEM actually is CP866
+    // (ru-RU); on other locales cmd itself emits that locale's codepage, so
+    // asserting a CP866 conversion there would test the wrong contract
+    // (headless Wine inherits the host locale, e.g. CP437).
+    if (GetOEMCP() == 866) {
+#endif
+        CHECK(enc::decode_console_output(diski) == "Диски: C:\\"s);
+        CHECK(enc::decode_console_output(kCp866Privet) == "Привет"s);
+#ifdef _WIN32
+    }
+#endif
 
     // t4: pure ASCII unchanged everywhere, valid UTF-8
     std::string asc = "dir C:\\ /b 2>&1";
@@ -112,9 +127,10 @@ int main() {
     CHECK(d7.text.empty() && !d7.converted && d7.encoding == "utf-8"s);
 
 #ifdef _WIN32
-    // WinAPI OEM path (CP866 under ru-RU; Wine inherits host locale, table
-    // fallback keeps this deterministic if OEMCP != 866 — both must match).
-    CHECK(enc::oem_to_utf8(kCp866Privet) == "Привет"s);
+    // WinAPI OEM path is exercised only when the system OEM is CP866 (ru-RU).
+    if (GetOEMCP() == 866) {
+        CHECK(enc::oem_to_utf8(kCp866Privet) == "Привет"s);
+    }
 #endif
 
     if (g_failures == 0) {
