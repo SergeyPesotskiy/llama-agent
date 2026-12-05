@@ -13,6 +13,7 @@ set(AGENT_CORE_SOURCES
     session-file.cpp
     tool-registry.cpp
     tool-output-guard.cpp
+    tool-output-utf8.cpp
     encoding-detect.cpp
     permission-policy.cpp
     permission.cpp
