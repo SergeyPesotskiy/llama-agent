@@ -86,6 +86,9 @@ public:
     // Enable yolo mode (skip all permission prompts)
     void set_yolo_mode(bool enabled) { yolo_mode_ = enabled; }
 
+    // Query yolo mode (used to skip external-dir/doom-loop prompts: yolo = auto-approve all)
+    bool is_yolo() const { return yolo_mode_; }
+
     // Check if a tool execution is allowed
     permission_state check_permission(const permission_request & request);
 

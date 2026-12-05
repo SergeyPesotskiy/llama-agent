@@ -52,7 +52,9 @@ tool_result agent_loop::execute_tool_call(const common_chat_tool_call & call) {
             if (path.is_relative()) {
                 path = std::filesystem::path(tool_ctx_.working_dir) / path;
             }
-            if (permission_mgr_.is_external_path(path.string())) {
+            // In yolo mode all permissions are auto-approved, so skip the
+            // external-dir prompt (it would otherwise block in non-TUI runs).
+            if (permission_mgr_.is_external_path(path.string()) && !permission_mgr_.is_yolo()) {
                 permission_request ext_req;
                 ext_req.type = permission_type::EXTERNAL_DIR;
                 ext_req.tool_name = call.name;
@@ -79,7 +81,8 @@ tool_result agent_loop::execute_tool_call(const common_chat_tool_call & call) {
     // Check doom loop
     std::hash<std::string> hasher;
     std::string args_hash = std::to_string(hasher(call.arguments));
-    if (permission_mgr_.is_doom_loop(call.name, args_hash)) {
+    // In yolo mode all permissions are auto-approved (no blocking prompt).
+    if (permission_mgr_.is_doom_loop(call.name, args_hash) && !permission_mgr_.is_yolo()) {
         req.description = "Detected repeated identical tool calls (doom loop)";
         auto response = permission_mgr_.prompt_user(req);
         if (response == permission_response::DENY_ONCE ||
