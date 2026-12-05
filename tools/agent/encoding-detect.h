@@ -42,9 +42,10 @@ struct text_decode_result {
 };
 
 // Decode raw bytes of a text file: BOM sniffing (UTF-8/UTF-16), strict UTF-8
-// passthrough, CP1251 fallback; NUL bytes => binary; NUL-free UTF-16 without
-// BOM is NOT detected (documented limitation). Normalizes CRLF -> LF in all
-// text branches.
+// passthrough, CP1251 fallback with CP866 (OEM) disambiguation via bytes
+// undefined in CP1251 (0x81 0x8D 0x8F 0x90 0x9D); NUL bytes => binary;
+// NUL-free UTF-16 without BOM is NOT detected (documented limitation).
+// Normalizes CRLF -> LF in all text branches.
 text_decode_result decode_text_bytes(const std::string & raw);
 
 } // namespace enc

@@ -75,6 +75,25 @@ int main() {
     auto d5b = enc::decode_text_bytes("line\r\n");
     CHECK(d5b.text == "line\n"s && d5b.converted && d5b.encoding == "utf-8"s);
 
+    // t7b: CP866 file bytes (cmd.exe redirect, "ИНФОРМАЦИЯ:") must be
+    // detected via the CP1251-invalid byte heuristic and decode to readable Russian.
+    {
+        std::string raw(kCp866Inform, sizeof(kCp866Inform) - 1);
+        auto d = enc::decode_text_bytes(raw);
+        CHECK(d.converted && d.encoding == "cp866"s);
+        CHECK(d.text == "ИНФОРМАЦИЯ:"s);
+        CHECK(enc::is_valid_utf8(d.text));
+    }
+
+    // t7c: CP866 text without CP1251-invalid bytes stays on the cp1251 path
+    // (documented ambiguity): output must still be valid UTF-8 (no crash).
+    {
+        std::string raw(kCp866DiskiShort, sizeof(kCp866DiskiShort) - 1);
+        auto d = enc::decode_text_bytes(raw);
+        CHECK(d.converted && d.encoding == "cp1251"s);
+        CHECK(enc::is_valid_utf8(d.text));
+    }
+
     // t8: round-trips through both codepages
     CHECK(enc::cp866_to_utf8(kCp866Round) == "Широкая электрическая юбка"s);
     CHECK(enc::cp1251_to_utf8(kCp1251Round) == "Широкая электрическая юбка"s);

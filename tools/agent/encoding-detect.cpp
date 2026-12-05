@@ -229,8 +229,26 @@ text_decode_result decode_text_bytes(const std::string & raw) {
     } else if (is_valid_utf8(raw)) {
         r.text = raw;
     } else {
-        r.text = cp1251_to_utf8(raw);
-        r.encoding = "cp1251";
+        // CP1251 vs CP866 disambiguation (encoding_fix.json R3: CP1251 first,
+        // OEM codepage as the final fallback): bytes 0x81 0x8D 0x8F 0x90 0x9D
+        // are undefined in Windows-1251 (OS-mapped to rare non-Russian letters)
+        // yet common in CP866 Cyrillic (Б Н П Р Э). Their presence marks the
+        // stream as OEM (CP866), e.g. files written by cmd.exe redirection.
+        bool cp1251_invalid = false;
+        for (size_t i = 0; i < n && !cp1251_invalid; i++) {
+            switch (p[i]) {
+                case 0x81: case 0x8D: case 0x8F: case 0x90: case 0x9D:
+                    cp1251_invalid = true; break;
+                default: break;
+            }
+        }
+        if (cp1251_invalid) {
+            r.text = cp866_to_utf8(raw);
+            r.encoding = "cp866";
+        } else {
+            r.text = cp1251_to_utf8(raw);
+            r.encoding = "cp1251";
+        }
         r.converted = true;
     }
 
